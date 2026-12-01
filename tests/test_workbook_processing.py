@@ -30,7 +30,7 @@ class SheetMock:
         assert options["LookIn"] == -4123
         assert options["SearchOrder"] == options["SearchDirection"] == 2
         return SimpleNamespace(Column=max(
-            cell.column for row in self.sheet.iter_rows() for cell in row if cell.value is not None
+            cell.column for cell in self.sheet._cells.values() if cell.value is not None
         ))
 
     def Range(self, first, last):
@@ -38,7 +38,22 @@ class SheetMock:
             for row in range(first.row, last.row + 1):
                 self.sheet.cell(row, first.col).value = None
 
-        return SimpleNamespace(ClearContents=clear, MergeCells=False)
+        class DataRange:
+            MergeCells = False
+
+            def ClearContents(self):
+                clear()
+
+            @property
+            def Value(self_range):
+                grid = tuple(tuple(
+                    "" if self.sheet.cell(row, col).value == '=IF(TRUE,"","非空白")' else self.sheet.cell(row, col).value
+                    for col in range(first.col, last.col + 1)
+                ) for row in range(first.row, last.row + 1))
+                scalar = len(grid) == 1 and len(grid[0]) == 1
+                return grid[0][0] if scalar else grid
+
+        return DataRange()
 
 
 class CellMock:
@@ -52,7 +67,7 @@ class CellMock:
 
     def End(self, direction):
         assert direction == -4159 and self.row == 1
-        return SimpleNamespace(Column=max(cell.column for cell in self.sheet.sheet[1] if cell.value is not None))
+        return SimpleNamespace(Column=max(cell.column for cell in self.sheet.sheet._cells.values() if cell.row == 1 and cell.value is not None))
 
     @property
     def Value(self):
@@ -247,7 +262,7 @@ def test_metabolic_uses_shared_rows_and_appends_only_once(level, color_mode, set
     target_col = 10 + VALID_LEVELS.index(level)
     assert workbook.active.cell(3, target_col).value == "代謝症候群；"
     assert all(workbook.active.cell(row, target_col).value is None for row in (2, 4, 5))
-    assert stats.metabolic_counts == {"符合": 1, "不符合": 1, "待確認": 1}
+    assert stats.metabolic_counts == {"符合": 1, "不符合": 1, "待確認": 1, "無相關檢查結果，略過": 0}
     assert any("第 4 列" in call.args[0] and "空腹血糖" in call.args[0] for call in processor.log_callback.call_args_list)
     workbook.close()
 
@@ -501,3 +516,79 @@ def test_existing_rule_uses_unique_configured_item_without_duplicates(setup_work
     assert workbook.active["B3"].value is None
     assert workbook.active["D3"].value == "項目；"
     workbook.close()
+
+
+@pytest.mark.parametrize("auto_end,expected_rows", [(True, 70), (False, 1997)])
+def test_sparse_workbook_effective_range_and_metabolic_skips(setup_workbook, auto_end, expected_rows):
+    headings = ["姓名", "工號", "性別", "檢驗", "腰圍", "SBP", "DBP", "FPG", "TG", "HDL", "第一級"]
+    rows = [headings, ["參考", None, None, 500], [None, None, None, 600]]
+    rows += [[None, None, "男", 0, *([None] * 6)] if row != 36 else ["合成", "E00", "男"] for row in range(4, 74)]
+    rows[4][4] = 95
+    rows[4][7] = 120
+    rows[5][3] = "無法解析"
+    rows[6][4:10] = [95, 132, 80, 120, 100, 50]
+    processor, source, output = setup_workbook(rows)
+    book = load_workbook(source)
+    sheet = book.active
+    sheet["D74"] = '=IF(TRUE,"","非空白")'
+    sheet["D75"] = "   "
+    sheet["D76"].fill = PatternFill("solid", fgColor="FF0000")
+    sheet["K2"] = "參考保留"
+    sheet["K36"] = "舊結果"
+    sheet["K1500"] = "舊尾端結果"
+    sheet["K2001"] = "超出範圍保留"
+    sheet["A100"] = "只有姓名"
+    sheet["D2001"] = 999
+    book.save(source)
+    book.close()
+    progress = Mock()
+    processor.progress_callback = progress
+    rule = CustomRule("", "共用", ">", "第三級", value=10, header="檢驗")
+    settings = GradingSettings(4, True, default_fallback="第一級")
+    stats = processor.process_custom_data(str(source), SheetMock.Name, "A1:D2000", str(output), [rule], settings, auto_end=auto_end)
+    assert (stats.configured_range, stats.actual_range) == ("A1:D2000", f"A4:D{73 if auto_end else 2000}")
+    assert (stats.scanned_rows, stats.valid_rows, stats.skipped_rows) == (expected_rows, 69, expected_rows - 69)
+    assert stats.metabolic_counts == {"符合": 1, "不符合": 0, "待確認": 1, "無相關檢查結果，略過": expected_rows - 2}
+    assert [(entry.row, entry.item) for entry in stats.reviews] == [(5, "代謝症候群"), (6, "檢驗")]
+    assert [call.args for call in processor.log_callback.call_args_list if "待確認" in call.args[0]] == [
+        (next(call.args[0] for call in processor.log_callback.call_args_list if "第 5 列" in call.args[0]),)
+    ]
+    assert progress.call_args.args == (expected_rows, expected_rows)
+    book = load_workbook(output)
+    sheet = book.active
+    assert (sheet["K2"].value, sheet["K4"].value, sheet["K36"].value) == ("參考保留", "檢驗；", None)
+    assert sheet["K1500"].value is None and sheet["K2001"].value == "超出範圍保留"
+    assert sheet["D74"].value == '=IF(TRUE,"","非空白")' and sheet["D76"].fill.fgColor.rgb == "00FF0000"
+    book.close()
+
+
+def test_blank_workbook_does_not_create_or_replace_output(setup_workbook):
+    processor, source, output = setup_workbook([
+        ["姓名", "工號", "性別", "檢驗", "一級"],
+        ["合成", "E00", "男", '=IF(TRUE,"","非空白")', "過期"],
+    ])
+    output.write_bytes(b"old output")
+    before = source.read_bytes()
+    with pytest.raises(ExcelProcessError, match="沒有有效檢查資料"):
+        processor.process_excel_data(str(source), SheetMock.Name, "A1:E2000", str(output))
+    assert output.read_bytes() == b"old output" and source.read_bytes() == before
+
+
+def test_outside_prerequisite_and_metabolic_columns_extend_last_row(setup_workbook):
+    processor, source, output = setup_workbook([
+        ["檢驗", "前置", "性別", "腰圍", "SBP", "DBP", "FPG", "TG", "HDL"],
+        [15, 5, "男"], [None, 3, "女"], [None, None, "男", 95], [None, None, "女"],
+    ])
+    rule = CustomRule("", "共用", ">", "第二級", header="檢驗", value=10,
+                      prerequisite=Prerequisite(header="前置", operator=">", value=1))
+    stats = processor.process_custom_data(str(source), SheetMock.Name, "A1:A2000", str(output),
+                                          [rule], GradingSettings(2, True))
+    assert stats.actual_range == "A2:A4" and stats.valid_rows == 3
+    assert stats.level_counts["第二級"] == 1 and stats.metabolic_counts["待確認"] == 1
+
+
+def test_unexamined_text_can_still_match_explicit_rule(setup_workbook):
+    processor, source, output = setup_workbook([["檢驗"], ["未檢查"]])
+    rule = CustomRule("", "共用", "exact", "第二級", header="檢驗", value="未檢查")
+    stats = processor.process_custom_data(str(source), SheetMock.Name, "A1:A2000", str(output), [rule])
+    assert stats.valid_rows == 1 and stats.level_counts["第二級"] == 1

@@ -11,18 +11,30 @@ from source_location import locate_source
 from openpyxl.utils.cell import column_index_from_string, get_column_letter
 
 
+STATUS_LABELS = {"normal": "正常", "info": "提示", "warning": "警告", "error": "錯誤"}
+STATUS_COLORS = {"info": "#e7f3ff", "warning": "#fff3cd", "error": "#f8d7da"}
+
+
+def status_summary(items):
+    counts = dict.fromkeys(STATUS_LABELS, 0)
+    for item in items:
+        counts[item.severity] += 1
+    return "｜".join(f"{label} {counts[key]}" for key, label in STATUS_LABELS.items())
+
+
 @dataclass(frozen=True)
 class RuleStatus:
     severity: str
     messages: tuple[str, ...] = ()
+    notices: tuple[str, ...] = ()
 
     @property
     def text(self) -> str:
-        if not self.messages:
-            return "正常"
-        if len(self.messages) == 1:
-            return f"⚠ {self.messages[0]}"
-        return f"⚠ {len(self.messages)} 個問題"
+        return STATUS_LABELS[self.severity]
+
+    @property
+    def export_text(self) -> str:
+        return "｜".join((self.text, *self.messages))
 
 
 def collect_rule_statuses(
@@ -32,11 +44,14 @@ def collect_rule_statuses(
     """以既有衝突檢查結果建立每條規則共用的顯示狀態。"""
     messages: list[list[str]] = [[] for _ in rules]
     severities = ["normal" for _ in rules]
+    notices: list[list[str]] = [[] for _ in rules]
     valid_rules: list[CustomRule] = []
     original_indexes: list[int] = []
     for index, rule in enumerate(rules):
         try:
             rule.validate()
+            if exam_items is not None and rule.item_id and rule.item_id not in exam_items:
+                raise ValueError(f"規則引用不存在的檢查項目：{rule.item_id}")
         except ValueError as exc:
             detail = str(exc)
             if "下限不可大於上限" in detail:
@@ -85,20 +100,28 @@ def collect_rule_statuses(
             "possible_conditional_match": "前置條件或不同來源可能同時命中",
         }[conflict.kind]
         item = (exam_items or {}).get(effective_rules[conflict.first_index].item_id)
-        if item and item.decision == "highest" and conflict.kind not in {"same_condition", "duplicate"}:
+        expected = item and item.decision == "highest" and conflict.kind not in {"same_condition", "duplicate"}
+        if expected:
             label = label.replace("，依規則順序判定", "") + "，同時命中時取最高級數"
         for valid_index in (conflict.first_index, conflict.second_index):
             index = original_indexes[valid_index]
             if label not in messages[index]:
                 messages[index].append(label)
-                severities[index] = "warning"
+                if expected:
+                    notices[index].append(label)
+                    if severities[index] == "normal":
+                        severities[index] = "info"
+                else:
+                    severities[index] = "warning"
 
     for specific, common in find_override_pairs(effective_rules):
         for valid_index in (specific, common):
             index = original_indexes[valid_index]
             if "與共用規則重疊" not in messages[index]:
                 messages[index].append("與共用規則重疊")
-                severities[index] = "warning"
+                notices[index].append("與共用規則重疊")
+                if severities[index] == "normal":
+                    severities[index] = "info"
 
     if isinstance(available_columns, Mapping):
         for index, rule in enumerate(rules):
@@ -112,15 +135,20 @@ def collect_rule_statuses(
                     messages[index].append(f"{title}：{location.detail}")
                     if not location.candidates:
                         severities[index] = "error"
-                    elif severities[index] == "normal":
-                        severities[index] = "warning"
+                    elif location.column is None:
+                        if severities[index] != "error":
+                            severities[index] = "warning"
+                    else:
+                        notices[index].append(messages[index][-1])
+                        if severities[index] == "normal":
+                            severities[index] = "info"
     elif available_columns is not None:
         for index, rule in enumerate(rules):
             if rule.column and rule.column not in available_columns:
                 messages[index].append("欄位不存在")
                 severities[index] = "error"
 
-    return [RuleStatus(severities[index], tuple(items)) for index, items in enumerate(messages)]
+    return [RuleStatus(severities[index], tuple(items), tuple(notices[index])) for index, items in enumerate(messages)]
 
 
 def rule_search_text(rule: CustomRule, header: str = "") -> str:
@@ -142,7 +170,7 @@ def filter_rule_indexes(
             continue
         if level != "全部" and rule.level != level:
             continue
-        if status != "全部" and {"正常": "normal", "警告": "warning", "錯誤": "error"}[status] != item_status.severity:
+        if status != "全部" and STATUS_LABELS[item_status.severity] != status:
             continue
         result.append(index)
     return result

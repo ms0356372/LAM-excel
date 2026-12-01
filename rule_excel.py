@@ -12,7 +12,7 @@ from rule_models import (
     DECISION_LABELS, FALLBACKS, KEYWORD_OPERATORS, LABEL_TO_OPERATOR, OPERATOR_LABELS,
     CustomRule, Prerequisite, parse_keywords,
 )
-from rule_view import collect_rule_statuses
+from rule_view import STATUS_COLORS, collect_rule_statuses
 
 RULE_SHEET = "規則"
 PREREQUISITE_HEADERS = ("前置欄位", "前置表頭", "前置判斷方式", "前置下限", "前置上限", "前置判斷值", "前置排除關鍵字")
@@ -36,8 +36,14 @@ class ImportRow:
     rule: CustomRule | None = None
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    notices: list[str] = field(default_factory=list)
     @property
-    def severity(self): return "error" if self.errors else "warning" if self.warnings else "normal"
+    def severity(self):
+        if self.errors:
+            return "error"
+        if self.warnings:
+            return "warning"
+        return "info" if self.notices else "normal"
 
 @dataclass
 class ImportResult:
@@ -116,7 +122,7 @@ def parse_excel_rule(values, mapping, excel_row):
         rule.validate()
     except ValueError as exc:
         if str(exc) not in row.errors: row.errors.append(str(exc))
-    if not rule.header: row.warnings.append("表頭空白")
+    if not rule.header: row.notices.append("依欄位字母定位，未保存表頭")
     row.rule = rule
     return row
 
@@ -202,7 +208,9 @@ def parse_rules_excel(path):
     valid = [r for r in rows if r.rule and not r.errors]
     for row, status in zip(valid, collect_rule_statuses([r.rule for r in valid], exam_items=result.settings.exam_items)):
         for message in status.messages:
-            if message not in row.warnings: row.warnings.append(message)
+            target = row.notices if message in status.notices else row.errors if status.severity == "error" else row.warnings
+            if message not in target:
+                target.append(message)
     return result
 
 def _read_settings(wb):
@@ -303,7 +311,9 @@ def export_rules_to_excel(path, rules, headers=None, settings=None):
     ws.title = RULE_SHEET
     ws.append(HEADERS)
     for i, (rule, status) in enumerate(zip(rules, statuses), 1):
-        _append_text_row(ws, format_rule_for_excel(rule, i, "正常" if not status.messages else "；".join(status.messages), headers))
+        _append_text_row(ws, format_rule_for_excel(rule, i, status.export_text, headers))
+        if status.severity in STATUS_COLORS:
+            ws.cell(ws.max_row, 11).fill = PatternFill("solid", fgColor=STATUS_COLORS[status.severity][1:])
     _format_sheet(ws)
     _instructions(wb)
     _write_settings(wb, settings)

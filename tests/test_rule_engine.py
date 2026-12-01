@@ -166,7 +166,9 @@ def test_rule_view_reports_duplicate_override_and_missing_column():
     assert "完全重複" in statuses[0].messages
     assert "與共用規則重疊" in statuses[2].messages
     assert statuses[3].severity == "error"
-    assert statuses[3].text == "⚠ 欄位不存在"
+    assert statuses[3].text == "錯誤"
+    assert "欄位不存在" in statuses[3].messages
+    assert statuses[2].severity == "info"
 
 
 def test_rule_view_reuses_model_validation_for_invalid_conditions():
