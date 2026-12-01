@@ -13,16 +13,21 @@ import tempfile
 import threading
 from copy import deepcopy
 from datetime import datetime
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 import customtkinter as ctk
 
-from config_manager import default_rules_path, load_rules_with_legacy_info, save_rules
+from config_manager import (
+    EXCEL_MAX_COLUMNS, EXCEL_MAX_ROWS, ColumnMapping, GradingSettings,
+    default_rules_path, load_rule_document, parse_start_row, save_rules,
+)
+from metabolic_engine import METABOLIC_FIELDS, field_candidates, field_is_compatible, screen_metabolic
 from rule_engine import (
     evaluate_custom_level,
     find_override_pairs,
@@ -30,15 +35,18 @@ from rule_engine import (
     is_blank_value,
 )
 from rule_models import (
+    KEYWORD_OPERATORS,
     LABEL_TO_OPERATOR,
     OPERATOR_LABELS,
     VALID_GENDERS,
+    VALID_LEVELS,
     CustomRule,
     format_rule_condition,
+    parse_keywords,
 )
 from rule_view import collect_rule_statuses, filter_rule_indexes
 from rule_excel import (
-    RuleExcelError, create_rule_excel_template, export_rules_to_excel,
+    RuleExcelError, export_rules_to_excel,
     parse_rules_excel,
 )
 
@@ -48,12 +56,11 @@ ctk.set_default_color_theme("blue")
 
 
 DEFAULT_RANGE = "M1:R2000"
-APP_VERSION = "2.0"
-MANAGEMENT_HEADER = "管理級數"
-LEVEL_HEADERS = ["第一級", "第二級", "第三級", "第四級"]
+APP_VERSION = "2.1"
+LEVEL_HEADERS = list(VALID_LEVELS)
+LEVEL_ALIASES = {name: level for level in LEVEL_HEADERS for name in (level, level[1:])}
+NON_SOURCE_HEADERS = {"管理級數", "總評", *LEVEL_ALIASES}
 COLOR_TO_LEVEL = {-4142: "第一級", 34: "第二級", 6: "第三級", 3: "第四級"}
-EXCEL_MAX_ROWS = 1_048_576
-EXCEL_MAX_COLUMNS = 16_384
 SAVE_FORMATS = {".xlsx": 51, ".xlsm": 52, ".xls": 56}
 
 HELP_SECTIONS = [
@@ -65,18 +72,7 @@ HELP_SECTIONS = [
 
 建議優先使用 .xlsx。
 如果使用 .xlsm，程式會保留原有 VBA 巨集。"""),
-    ("三、匯入 Excel 前注意事項", """1. Excel 第一列必須為表頭。
-2. 工作表第一列必須存在「管理級數」表頭。
-3. 表頭名稱必須完全一致，不可多空格、少字或使用其他名稱。
-   正確：管理級數
-   錯誤：管理 級數、管理級、管理級數　
-4. 欲判斷的資料欄位也必須在第一列有表頭名稱。
-5. 欲處理的資料必須位於使用者指定的資料範圍內。例如 M1:R2000 只會判斷 M 到 R 欄、1 到 2000 列的內容。
-6. 指定範圍以第一列作為表頭，實際資料從第二列開始判斷。
-7. 空白儲存格不會進行管理級數判斷。
-8. 儲存格即使有底色，只要沒有任何資料，仍視為空白，不會列入結果。
-9. 建議處理前先將 Excel 檔案關閉，避免檔案被鎖定而無法儲存。
-10. 建議先保留原始 Excel 備份。"""),
+    ("三、匯入 Excel 前注意事項", "Excel 第 1 列固定為表頭。關閉原始活頁簿後，選擇工作表、分析範圍及資料起始列。"),
     ("四、ColorIndex 判斷規則", """ColorIndex -4142 → 第一級
 ColorIndex 34    → 第二級
 ColorIndex 6     → 第三級
@@ -94,66 +90,18 @@ ColorIndex 3     → 第四級
 噪音作業；粉塵作業；
 
 排列順序依 Excel 欄位由左至右。"""),
-    ("六、四個級數欄位", """程式會在「管理級數」後方建立：
-第一級
-第二級
-第三級
-第四級
-
-如果這四個欄位已經存在，不會重複新增。
-每次重新執行時，程式會先清除這四個欄位原本的整理結果，再重新計算，因此不會重複累加舊資料。"""),
-    ("七、資料範圍說明", """資料範圍可自行輸入。例如 M1:R2000 代表：
-起始欄：M
-結束欄：R
-起始列：1
-結束列：2000
-
-程式只會判斷此範圍內的儲存格，範圍外的資料不會被判斷。如果輸入格式錯誤，程式會停止處理並顯示錯誤訊息。"""),
-    ("八、輸出檔案", """程式原則上使用另存新檔，不直接修改原始檔案。
-請確認輸出位置有寫入權限。處理完成後，請確認輸出檔案是否正常開啟。"""),
-    ("九、常見錯誤", """1. 問題：找不到「管理級數」
-   原因：第一列表頭不存在完全相同的「管理級數」。
-
-2. 問題：某些資料沒有被分類
-   可能原因：
-   • 儲存格為空白
-   • ColorIndex 不是指定的四種
-   • 資料不在指定範圍內
-   • 表頭為空白
-   • Excel 使用的是條件格式，看起來有顏色但原始 ColorIndex 不符合
-
-3. 問題：Excel 無法儲存
-   可能原因：
-   • Excel 檔案目前已開啟
-   • 檔案被其他程式鎖定
-   • 輸出資料夾沒有寫入權限
-   • 檔案名稱或路徑異常
-
-4. 問題：處理結果與預期不同
-   建議先確認：
-   • 指定的資料範圍
-   • 第一列表頭
-   • 儲存格實際 ColorIndex
-   • 儲存格是否真的有資料"""),
-    ("十、建議操作流程", """1. 準備 Excel 檔案
-2. 確認第一列為表頭
-3. 確認有「管理級數」
-4. 關閉 Excel 檔案
-5. 開啟本工具
-6. 選擇 Excel 檔案
-7. 選擇工作表
-8. 輸入資料範圍
-9. 選擇輸出位置
-10. 按下開始整理
-11. 等待處理完成
-12. 開啟輸出 Excel 確認結果"""),
+    ("六、四個級數欄位", "重用第一級／一級至第四級／四級欄位，僅在工作表最右側補齊缺項。若同一級有多個欄位，請選擇輸出位置。管理級數與總評保留原樣。"),
+    ("七、資料範圍", "例如 M1:R2000，資料起始列設為 4 時，僅讀取 M～R 欄第 4～2000 列並更新相同列的分級結果。"),
+    ("八、代謝症候群", "可在兩種模式勾選並指定級數。男性腰圍 ≥90 cm、女性 ≥80 cm；收縮壓 ≥130 或舒張壓 ≥85 mmHg 合計一項；空腹血糖 ≥100、三酸甘油酯 ≥150、男性 HDL-C <40 或女性 <50 mg/dL。確認三項異常即符合，缺漏可能列為待確認。未納入用藥資訊的數值篩檢不等同完整臨床診斷。"),
+    ("九、輸出", "另存為與原始檔相同格式的新檔。若輸出檔已存在，請先確認是否覆蓋。"),
 ]
 
 CUSTOM_HELP_SECTIONS = [
     ("功能說明", "依 Excel 儲存格實際內容，按照使用者設定的規則，產生第一級至第四級。"),
-    ("Excel 格式", "第一列必須為表頭，且必須有「管理級數」。使用男／女專用規則時，第一列也必須有「性別」，內容使用「男」或「女」；性別欄可以位於分析範圍外。"),
-    ("分析資料範圍", "例如 M1:R2000 代表只分析 M～R 的來源欄位，資料由第 2 列開始。所有規則的欄位都必須位於範圍內。"),
-    ("規則種類", "支援區間、>、>=、<、<=、完全相符。區間包含上下限，例如 1～10 等同 1 <= value <= 10。"),
+    ("Excel 格式", "第一列必須為表頭。使用男／女專用規則時，第一列也必須有「性別」，內容使用「男」或「女」；性別欄可以位於分析範圍外。"),
+    ("分析資料範圍", "例如 M1:R2000 代表只分析 M～R 的來源欄位，資料依「資料起始列」設定。所有規則欄位都必須位於範圍內。執行時會核對規則表頭。"),
+    ("規則種類", "支援區間、>、>=、<、<=、完全相符、包含任一關鍵字、包含全部關鍵字。關鍵字每行一個，英文忽略大小寫；排除詞只排除該詞涵蓋的命中位置。"),
+    HELP_SECTIONS[-2],
     ("比較範例", ">10.6 → 第三級\n<25.8 → 第二級\n數字或看起來是數字的文字都會嘗試轉換。"),
     ("完全相符範例", "++ → 第二級\n代謝症候群 → 第四級\n比較前會移除前後空白，但不是模糊搜尋。"),
     ("男女設定", "共用：男女皆使用。\n男／女：只套用相同性別。專用規則先判斷；若沒有符合，再使用共用規則。"),
@@ -162,7 +110,7 @@ CUSTOM_HELP_SECTIONS = [
     ("規則狀態", "狀態欄可協助檢查規則重疊、完全重複、相同條件不同分級、欄位不存在等問題；選取規則後可查看完整狀態。"),
     ("刪除規則", "存在的規則會直接生效。如果某條規則不再使用，請在規則列表選取後按「刪除規則」；系統不保留停用規則。"),
     ("規則總覽", "規則總覽使用只讀表格顯示全部規則，維持正式 first match wins 順序；可搜尋，並依性別、分級及狀態篩選。如需修改，請回到主畫面的規則列表。"),
-    ("Excel 匯出", "可將目前全部規則匯出成 Excel，欄位為順序、欄位、表頭、性別、判斷方式、下限、上限、判斷值、分級、備註、檢查結果；沒有規則時可產生空白範本。"),
+    ("Excel 匯出", "可將目前全部規則匯出成 Excel，欄位為順序、欄位、表頭、性別、判斷方式、下限、上限、判斷值、分級、備註、檢查結果及排除關鍵字。另有設定工作表。沒有規則時可產生空白範本。"),
     ("Excel 匯入", "匯入前會依序執行格式檢查、規則驗證、衝突檢查並顯示預覽，不會直接覆蓋。確認後可選擇取代全部或合併；大量修改前建議先使用備份規則。舊版 Excel 若有「啟用」欄，是／TRUE／1 會讀取，否／FALSE／0 會忽略。"),
     ("注意事項", "空白儲存格會跳過。數值規則遇到無法轉換的文字不會判斷成功，也不會中斷。規則可存成 JSON；損壞的 JSON 不會阻止程式啟動。"),
 ]
@@ -180,14 +128,11 @@ class ExcelRange:
     start_row: int
     end_col: int
     end_row: int
-
-    @property
-    def row_count(self) -> int:
-        return self.end_row - self.start_row + 1
+    data_start_row: int = 2
 
     @property
     def data_row_count(self) -> int:
-        return max(0, self.end_row - self.start_row)
+        return self.end_row - self.data_start_row + 1
 
 
 @dataclass
@@ -201,6 +146,13 @@ class ProcessStats:
     level_counts: dict[str, int] = field(default_factory=lambda: {name: 0 for name in LEVEL_HEADERS})
     ignored_color_cells: int = 0
     output_path: str = ""
+    metabolic_counts: dict[str, int] = field(default_factory=dict)
+
+    def _metabolic_message(self) -> str:
+        if not self.metabolic_counts:
+            return ""
+        counts = "、".join(f"{label} {count} 人" for label, count in self.metabolic_counts.items())
+        return f"\n代謝症候群數值篩檢：{counts}"
 
     def to_message(self) -> str:
         return (
@@ -213,7 +165,7 @@ class ProcessStats:
             f"第三級寫入項目數：{self.level_counts['第三級']}\n"
             f"第四級寫入項目數：{self.level_counts['第四級']}\n"
             f"忽略的其他 ColorIndex 儲存格數：{self.ignored_color_cells}\n"
-            f"輸出檔案路徑：{self.output_path}"
+            f"輸出檔案路徑：{self.output_path}{self._metabolic_message()}"
         )
 
 
@@ -236,7 +188,7 @@ class CustomProcessStats(ProcessStats):
             f"第四級項目數：{self.level_counts['第四級']}\n"
             f"無法轉換成數字的項目數：{self.numeric_conversion_failures}\n"
             f"未符合任何規則的項目數：{self.unmatched_cells}\n"
-            f"輸出檔案路徑：{self.output_path}"
+            f"輸出檔案路徑：{self.output_path}{self._metabolic_message()}"
         )
 
 
@@ -257,7 +209,7 @@ def column_index_to_letter(column_index: int) -> str:
     return letters
 
 
-def validate_range(range_text: str) -> ExcelRange:
+def validate_range(range_text: str, data_start_row: int = 2) -> ExcelRange:
     """驗證並解析 A1:B2 形式的資料範圍。"""
     match = re.fullmatch(r"\s*([A-Za-z]{1,3})(\d+)\s*:\s*([A-Za-z]{1,3})(\d+)\s*", range_text or "")
     if not match:
@@ -274,17 +226,18 @@ def validate_range(range_text: str) -> ExcelRange:
         raise ExcelProcessError("指定範圍超出 Excel 可使用範圍。")
     if start_row != 1:
         raise ExcelProcessError("範圍起始列必須為第 1 列，因為第一列為來源表頭。")
-    return ExcelRange(start_col, start_row, end_col, end_row)
+    try:
+        data_start_row = parse_start_row(data_start_row)
+    except ValueError as exc:
+        raise ExcelProcessError(str(exc)) from exc
+    if data_start_row > end_row:
+        raise ExcelProcessError("資料起始列不可大於分析範圍的結束列。")
+    return ExcelRange(start_col, start_row, end_col, end_row, data_start_row)
 
 
 def format_range(excel_range: ExcelRange) -> str:
     """將 ExcelRange 轉回 A1:B2 字串。"""
     return f"{column_index_to_letter(excel_range.start_col)}{excel_range.start_row}:{column_index_to_letter(excel_range.end_col)}{excel_range.end_row}"
-
-
-def is_blank(value: Any) -> bool:
-    """判斷 None、空字串、只有空白字元的字串是否為空白。"""
-    return value is None or (isinstance(value, str) and value.strip() == "")
 
 
 def normalize_color_index(color_index: Any) -> int | None:
@@ -311,6 +264,7 @@ class ExcelProcessor:
         self.log_callback = log_callback
         self.excel = None
         self.workbook = None
+        self._com = None
 
     def log(self, message: str) -> None:
         if self.log_callback:
@@ -323,154 +277,255 @@ class ExcelProcessor:
     def load_worksheet_names(self, file_path: str) -> list[str]:
         """以獨立 Excel 執行個體讀取工作表名稱。"""
         self._validate_input_file(file_path)
-        self._open_excel(file_path, read_only=True)
         try:
+            self._open_excel(file_path, read_only=True)
             return [sheet.Name for sheet in self.workbook.Worksheets]
         finally:
             self.release_excel_objects(save_changes=False)
 
     def load_worksheet_info(self, file_path: str, worksheet_name: str) -> dict[int, str]:
-        """讀取指定工作表第一列表頭，供規則欄位下拉選單使用。"""
         self._validate_input_file(file_path)
-        self._open_excel(file_path, read_only=True)
         try:
-            worksheet = self._get_worksheet(worksheet_name)
-            last_col = worksheet.Cells(1, worksheet.Columns.Count).End(-4159).Column
-            return {
-                col: str(worksheet.Cells(1, col).Value or "").strip()
-                for col in range(1, last_col + 1)
-            }
+            self._open_excel(file_path, read_only=True)
+            return self._worksheet_headers(self._get_worksheet(worksheet_name))
         finally:
             self.release_excel_objects(save_changes=False)
 
-    def process_excel_data(self, file_path: str, worksheet_name: str, range_text: str, output_path: str) -> ProcessStats:
-        """主要整理流程。"""
-        original_range = validate_range(range_text)
+    @staticmethod
+    def _worksheet_headers(worksheet) -> dict[int, str]:
+        edge = worksheet.Cells(1, worksheet.Columns.Count)
+        last_col = worksheet.Columns.Count if edge.Value is not None else edge.End(-4159).Column
+        return {
+            col: str(worksheet.Cells(1, col).Value or "").strip()
+            for col in range(1, last_col + 1)
+        }
+
+    def process_excel_data(self, file_path, worksheet_name, range_text, output_path,
+                           settings=None, *, choose=None, confirm=None) -> ProcessStats:
+        return self._process(file_path, worksheet_name, range_text, output_path, settings, None, choose, confirm)
+
+    def process_custom_data(self, file_path, worksheet_name, range_text, output_path, rules,
+                            settings=None, *, choose=None, confirm=None) -> CustomProcessStats:
+        return self._process(file_path, worksheet_name, range_text, output_path, settings, rules, choose, confirm)
+
+    def _process(self, file_path, worksheet_name, range_text, output_path, settings, rules, choose, confirm):
+        settings = settings or GradingSettings()
+        settings = GradingSettings.from_dict(settings.to_dict())
+        area = validate_range(range_text, settings.data_start_row)
         self._validate_paths(file_path, output_path)
-        self._open_excel(file_path, read_only=False)
+        self._ensure_writable(output_path)
         try:
+            self._open_excel(file_path, read_only=True)
             worksheet = self._get_worksheet(worksheet_name)
-            self._ensure_writable(output_path)
-            source_headers = self._capture_source_headers(worksheet, original_range)
-            management_col = self.find_management_level_column(worksheet)
-            level_columns, inserted_count = self.create_level_columns(worksheet, management_col)
-            adjusted_range, adjusted_headers = self._adjust_source_range(original_range, source_headers, management_col, inserted_count)
-            self._validate_adjusted_headers(adjusted_headers)
-            self._clear_old_results(worksheet, level_columns, adjusted_range.end_row)
-            stats = self._scan_and_write(worksheet, worksheet_name, adjusted_range, adjusted_headers, level_columns)
+            if area.end_col > worksheet.Columns.Count or area.end_row > worksheet.Rows.Count:
+                raise ExcelProcessError("指定範圍超出此活頁簿格式可使用的範圍。")
+            headers = self._worksheet_headers(worksheet)
+            source = self._source_headers(headers, area, color_mode=rules is None)
+            rule_map, gender_col = self._prepare_rules(rules, headers, source, choose)
+            metabolic_cols = self._metabolic_columns(headers, settings, choose)
+            level_columns, missing = self._plan_level_columns(worksheet, headers, choose)
+            output_version = self._confirm_output(file_path, output_path, confirm)
+            result_ranges = [
+                worksheet.Range(worksheet.Cells(area.data_start_row, col), worksheet.Cells(area.end_row, col))
+                for col in level_columns.values()
+            ]
+            if any(result.MergeCells is not False for result in result_ranges) or any(
+                worksheet.Cells(1, level_columns[level]).MergeCells for level in missing
+            ):
+                raise ExcelProcessError("分級結果範圍有合併儲存格，請先取消相關的合併。")
+            for level in missing:
+                worksheet.Cells(1, level_columns[level]).Value = level
+            for result_range in result_ranges:
+                result_range.ClearContents()
+            self.log(f"分析範圍：{format_range(area)}，資料第 {area.data_start_row}～{area.end_row} 列")
+            stats = self._scan(
+                worksheet, worksheet_name, area, source, level_columns,
+                rule_map, gender_col, metabolic_cols, settings.metabolic_level,
+            )
             stats.output_path = output_path
-            self.save_output_file(output_path)
+            del result_ranges, result_range, worksheet
+            self._publish_output(file_path, output_path, output_version)
             return stats
         finally:
             self.release_excel_objects(save_changes=False)
 
-    def process_custom_data(self, file_path: str, worksheet_name: str, range_text: str, output_path: str, rules: list[CustomRule]) -> CustomProcessStats:
-        """依儲存格內容與自訂規則整理，重用 V1 的欄位建立與輸出流程。"""
-        original_range = validate_range(range_text)
-        self._validate_paths(file_path, output_path)
+    def _source_headers(self, headers, area, *, color_mode):
+        source = {}
+        for col in range(area.start_col, area.end_col + 1):
+            header = headers.get(col, "")
+            if header in NON_SOURCE_HEADERS:
+                continue
+            if not header and color_mode:
+                raise ExcelProcessError(f"來源範圍的 {column_index_to_letter(col)} 欄表頭不可為空白。")
+            if header:
+                source[col] = header
+        return source
+
+    @staticmethod
+    def _choose_column(title, detail, candidates, headers, choose) -> int:
+        labels = {col: f"{column_index_to_letter(col)} 欄 — {headers[col]}" for col in candidates}
+        if not labels:
+            raise ExcelProcessError(detail + "\n沒有可用的候選欄位。")
+        prompt = detail + "\n候選欄位：" + "、".join(labels.values())
+        if choose is None:
+            raise ExcelProcessError(prompt)
+        selected = choose(title, detail, labels)
+        if selected not in labels:
+            raise ExcelProcessError("欄位尚未確認，已取消整理。")
+        return selected
+
+    def _prepare_rules(self, rules, headers, source, choose):
+        if rules is None:
+            return None, None
         if not rules:
             raise ExcelProcessError("請至少建立一條自訂規則。")
+        rule_map = {}
+        resolutions = {}
         for rule in rules:
-            try:
-                rule.validate()
-            except ValueError as exc:
-                raise ExcelProcessError(f"規則欄位 {rule.column}：{exc}") from exc
+            rule.validate()
             col = column_letter_to_index(rule.column)
-            if not original_range.start_col <= col <= original_range.end_col:
-                raise ExcelProcessError(f"規則欄位 {rule.column} 不在目前分析資料範圍內。")
+            actual = headers.get(col, "")
+            if rule.header and rule.header != actual:
+                key = (col, rule.header)
+                if key not in resolutions:
+                    candidates = [candidate for candidate, header in source.items() if header == rule.header]
+                    other = [column_index_to_letter(index) for index, header in headers.items()
+                             if header == rule.header and index not in source]
+                    detail = f"{rule.column} 欄預期「{rule.header}」，實際為「{actual or '空白／不存在'}」。"
+                    if other:
+                        detail += f"\n分析範圍外或不可用的同名欄位：{'、'.join(other)}。"
+                    resolutions[key] = self._choose_column("核對規則欄位", detail, candidates, headers, choose)
+                col = resolutions[key]
+            elif not rule.header:
+                self.log(f"規則 {rule.column} 欄未保存表頭，依欄位字母判斷。")
+            if col not in source:
+                raise ExcelProcessError(f"規則欄位 {rule.column} 不在分析範圍、缺少表頭或屬於保留欄位。")
+            rule_map.setdefault(col, []).append(rule)
+        gender_cols = [col for col, header in headers.items() if header == "性別"]
+        if any(rule.gender != "共用" for rule in rules) and len(gender_cols) != 1:
+            gender_col = self._choose_column("選擇性別欄位", "男女專用規則需要對應「性別」欄。", gender_cols, headers, choose)
+        else:
+            gender_col = gender_cols[0] if len(gender_cols) == 1 else None
+        return rule_map, gender_col
 
-        self._open_excel(file_path, read_only=False)
+    def _metabolic_columns(self, headers, settings, choose):
+        if not settings.metabolic_enabled:
+            return {}
+        usable = {col: header for col, header in headers.items() if header and header not in NON_SOURCE_HEADERS}
+        columns = {}
+        for name in METABOLIC_FIELDS:
+            saved = settings.metabolic_columns.get(name)
+            saved_col = column_letter_to_index(saved.column) if saved else None
+            available = {col: header for col, header in usable.items() if field_is_compatible(name, header)}
+            candidates = field_candidates(name, available)
+            if saved and available.get(saved_col) == saved.header:
+                col = saved_col
+            elif not saved and len(candidates) == 1:
+                col = candidates[0]
+            else:
+                detail = f"請確認「{name}」欄位。數值單位須為 cm、mmHg 或 mg/dL。"
+                if saved:
+                    detail += f"\n原本對應 {saved.column} 欄「{saved.header}」，目前為「{headers.get(saved_col) or '空白／不存在'}」。"
+                col = self._choose_column("代謝症候群欄位", detail, candidates or list(available), available, choose)
+            if col in columns.values():
+                raise ExcelProcessError("代謝症候群各指標必須對應不同欄位，請修正欄位對應。")
+            columns[name] = col
+            self.log(f"代謝症候群 {name}：{column_index_to_letter(col)} 欄「{headers[col]}」")
+        return columns
+
+    def _plan_level_columns(self, worksheet, headers, choose):
+        columns = {}
+        for level in LEVEL_HEADERS:
+            candidates = [col for col, header in headers.items() if LEVEL_ALIASES.get(header) == level]
+            if len(candidates) > 1:
+                columns[level] = self._choose_column("選擇分級結果欄位", f"「{level}」有多個候選欄位，請選擇要寫入的位置。", candidates, headers, choose)
+            elif candidates:
+                columns[level] = candidates[0]
+        missing = [level for level in LEVEL_HEADERS if level not in columns]
+        if missing:
+            # xlFormulas, xlPart, xlByColumns, xlPrevious：包含空字串公式及無表頭資料。
+            last = worksheet.Cells.Find(
+                What="*", After=worksheet.Cells(1, 1), LookIn=-4123, LookAt=2,
+                SearchOrder=2, SearchDirection=2, MatchCase=False, SearchFormat=False,
+            )
+            rightmost = max((col for col, name in headers.items() if name), default=0)
+            if last is not None:
+                rightmost = max(rightmost, last.Column)
+            if rightmost + len(missing) > worksheet.Columns.Count:
+                raise ExcelProcessError("工作表最右側沒有足夠空間建立分級欄位。")
+            columns.update({level: rightmost + offset for offset, level in enumerate(missing, 1)})
+        return columns, missing
+
+    @staticmethod
+    def _output_version(path):
         try:
-            worksheet = self._get_worksheet(worksheet_name)
-            source_headers = self._capture_source_headers(worksheet, original_range)
-            management_col = self.find_management_level_column(worksheet)
-            gender_col = self._find_header_column(worksheet, "性別")
-            if any(rule.gender != "共用" for rule in rules) and gender_col is None:
-                raise ExcelProcessError("找不到表頭「性別」，目前規則包含男女分別設定，請確認 Excel 第一列。")
-            self._ensure_writable(output_path)
-            level_columns, inserted_count = self.create_level_columns(worksheet, management_col)
-            adjusted_range, adjusted_headers = self._adjust_source_range(original_range, source_headers, management_col, inserted_count)
-            self._validate_adjusted_headers(adjusted_headers)
-            if gender_col is not None and inserted_count and gender_col >= management_col + 1:
-                gender_col += inserted_count
-            rule_map: dict[int, list[CustomRule]] = {}
-            for rule in rules:
-                original_col = column_letter_to_index(rule.column)
-                adjusted_col = original_col + inserted_count if inserted_count and original_col >= management_col + 1 else original_col
-                rule_map.setdefault(adjusted_col, []).append(rule)
-            self._clear_old_results(worksheet, level_columns, adjusted_range.end_row)
-            self.log(f"載入 {len(rules)} 條規則")
-            self.log(f"分析範圍：{range_text}")
-            if gender_col is not None:
-                self.log(f"找到性別欄：{column_index_to_letter(gender_col)}")
-            stats = self._scan_custom_and_write(worksheet, worksheet_name, adjusted_range, adjusted_headers, level_columns, gender_col, rule_map)
-            stats.output_path = output_path
-            self.save_output_file(output_path)
-            return stats
-        finally:
-            self.release_excel_objects(save_changes=False)
+            stat = Path(path).lstat()
+        except FileNotFoundError:
+            return None
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
-    def find_management_level_column(self, worksheet) -> int:
-        """在第一列尋找「管理級數」表頭。"""
-        last_col = worksheet.Cells(1, worksheet.Columns.Count).End(-4159).Column  # xlToLeft
-        for col in range(1, last_col + 1):
-            if str(worksheet.Cells(1, col).Value or "").strip() == MANAGEMENT_HEADER:
-                return col
-        raise ExcelProcessError("找不到表頭「管理級數」，請確認 Excel 第一列內容。")
-
-    def _find_header_column(self, worksheet, header_name: str) -> int | None:
-        last_col = worksheet.Cells(1, worksheet.Columns.Count).End(-4159).Column
-        for col in range(1, last_col + 1):
-            if str(worksheet.Cells(1, col).Value or "").strip() == header_name:
-                return col
-        return None
-
-    def create_level_columns(self, worksheet, management_col: int) -> tuple[dict[str, int], int]:
-        """建立或重用第一級至第四級欄位。"""
-        existing = self._find_level_columns_after_management(worksheet, management_col)
-        if all(header in existing for header in LEVEL_HEADERS):
-            self.log("已存在第一級至第四級表頭，將直接重用既有欄位。")
-            return {header: existing[header] for header in LEVEL_HEADERS}, 0
-
-        insert_at = management_col + 1
-        worksheet.Columns(f"{column_index_to_letter(insert_at)}:{column_index_to_letter(insert_at + 3)}").Insert(Shift=1)
-        for offset, header in enumerate(LEVEL_HEADERS):
-            target_col = insert_at + offset
-            worksheet.Cells(1, management_col).Copy()
-            worksheet.Cells(1, target_col).PasteSpecial(Paste=-4122)  # xlPasteFormats
-            worksheet.Cells(1, target_col).Value = header
-            worksheet.Columns(management_col).Copy()
-            worksheet.Columns(target_col).PasteSpecial(Paste=-4122)
-        worksheet.Application.CutCopyMode = False
-        self.log("已在管理級數後方新增第一級至第四級欄位。")
-        return {header: insert_at + index for index, header in enumerate(LEVEL_HEADERS)}, 4
+    def _confirm_output(self, file_path, output_path, confirm):
+        self._validate_paths(file_path, output_path)
+        version = self._output_version(output_path)
+        if version is not None:
+            if confirm is None or not confirm("覆蓋輸出檔案", f"輸出檔案已存在，確定覆蓋？\n{output_path}"):
+                raise ExcelProcessError("輸出檔案尚未確認覆蓋，已取消整理。")
+        return version
 
     def get_cell_color_index(self, cell) -> int | None:
         """取得 Excel 原生 Interior.ColorIndex。"""
         return normalize_color_index(cell.Interior.ColorIndex)
 
+    def _publish_output(self, file_path, output_path, expected_version):
+        target = Path(output_path).absolute()
+        staged = target.with_name(f"~LAM-{uuid4().hex}{target.suffix}")
+        try:
+            self.save_output_file(str(staged))
+            # Windows 必須先關閉 Excel 對暫存檔的控制代碼。
+            self.release_excel_objects(save_changes=False)
+            self._validate_paths(file_path, output_path)
+            if self._output_version(target) != expected_version:
+                raise ExcelProcessError("輸出檔案在處理期間已有變更，請重新確認後執行。")
+            if expected_version is not None:
+                staged.replace(target)
+            elif os.name == "nt":
+                staged.rename(target)  # Windows rename 不會覆蓋突然出現的檔案。
+            else:
+                os.link(staged, target)
+        finally:
+            staged.unlink(missing_ok=True)
+
     def save_output_file(self, output_path: str) -> None:
-        """依副檔名另存新檔，保留 xlsm 巨集格式。"""
         extension = Path(output_path).suffix.lower()
-        file_format = SAVE_FORMATS.get(extension, 51)
-        self.workbook.SaveAs(os.path.abspath(output_path), FileFormat=file_format)
+        self.workbook.SaveAs(os.path.abspath(output_path), FileFormat=SAVE_FORMATS[extension])
 
     def release_excel_objects(self, save_changes: bool = False) -> None:
-        """關閉本程式建立的 Workbook 與 Excel Application。"""
-        if self.workbook is not None:
-            self.workbook.Close(SaveChanges=save_changes)
-            self.workbook = None
-        if self.excel is not None:
-            self.excel.Quit()
-            self.excel = None
+        workbook, self.workbook = self.workbook, None
+        excel, self.excel = self.excel, None
+        com, self._com = self._com, None
+        try:
+            if workbook is not None:
+                workbook.Close(SaveChanges=save_changes)
+        finally:
+            try:
+                if excel is not None:
+                    excel.Quit()
+            finally:
+                if com is not None:
+                    com.CoUninitialize()
 
     def _open_excel(self, file_path: str, read_only: bool) -> None:
+        import pythoncom
         import win32com.client
 
+        pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
+        self._com = pythoncom
         self.excel = win32com.client.DispatchEx("Excel.Application")
         self.excel.Visible = False
         self.excel.DisplayAlerts = False
-        self.workbook = self.excel.Workbooks.Open(os.path.abspath(file_path), ReadOnly=read_only)
+        self.excel.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
+        self.excel.EnableEvents = False
+        self.workbook = self.excel.Workbooks.Open(os.path.abspath(file_path), UpdateLinks=0, ReadOnly=read_only)
 
     def _validate_input_file(self, file_path: str) -> None:
         if not file_path or not Path(file_path).exists():
@@ -482,11 +537,19 @@ class ExcelProcessor:
         self._validate_input_file(file_path)
         if not output_path:
             raise ExcelProcessError("請選擇輸出檔案路徑。")
-        output_parent = Path(output_path).expanduser().resolve().parent
+        source = Path(file_path)
+        target = Path(output_path)
+        if source.resolve() == target.resolve() or (target.exists() and source.samefile(target)):
+            raise ExcelProcessError("輸出檔案不可與原始檔案指向同一實際檔案。")
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise ExcelProcessError("請選擇一般檔案作為輸出位置。")
+        output_parent = target.resolve().parent
         if not output_parent.exists():
             raise ExcelProcessError("輸出路徑的資料夾不存在。")
         if Path(output_path).suffix.lower() not in SAVE_FORMATS:
             raise ExcelProcessError("輸出檔案副檔名需為 .xlsx、.xlsm 或 .xls。")
+        if source.suffix.lower() != target.suffix.lower():
+            raise ExcelProcessError("輸出檔案必須沿用原始副檔名，以保留工作簿格式與巨集。")
 
     def _ensure_writable(self, output_path: str) -> None:
         """以暫存檔測試輸出目錄寫入權限。"""
@@ -503,104 +566,61 @@ class ExcelProcessor:
                 return sheet
         raise ExcelProcessError("工作表不存在，請重新選擇工作表。")
 
-    def _capture_source_headers(self, worksheet, excel_range: ExcelRange) -> list[tuple[int, str]]:
-        headers = []
-        for col in range(excel_range.start_col, excel_range.end_col + 1):
-            value = worksheet.Cells(excel_range.start_row, col).Value
-            if is_blank(value):
-                raise ExcelProcessError("來源範圍的表頭不可為空白。")
-            headers.append((col, str(value).strip()))
-        return headers
-
-    def _find_level_columns_after_management(self, worksheet, management_col: int) -> dict[str, int]:
-        found = {}
-        for offset in range(1, 5):
-            col = management_col + offset
-            header = str(worksheet.Cells(1, col).Value or "").strip()
-            if header in LEVEL_HEADERS:
-                found[header] = col
-        return found
-
-    def _adjust_source_range(self, original_range: ExcelRange, headers: list[tuple[int, str]], management_col: int, inserted_count: int) -> tuple[ExcelRange, list[tuple[int, str]]]:
-        if inserted_count == 0:
-            return original_range, headers
-        insert_at = management_col + 1
-        adjusted_headers = []
-        for original_col, header in headers:
-            adjusted_col = original_col + inserted_count if original_col >= insert_at else original_col
-            adjusted_headers.append((adjusted_col, header))
-        adjusted_start = original_range.start_col + inserted_count if original_range.start_col >= insert_at else original_range.start_col
-        adjusted_end = original_range.end_col + inserted_count if original_range.end_col >= insert_at else original_range.end_col
-        return ExcelRange(adjusted_start, original_range.start_row, adjusted_end, original_range.end_row), adjusted_headers
-
-    def _validate_adjusted_headers(self, headers: list[tuple[int, str]]) -> None:
-        for _col, header in headers:
-            if header in LEVEL_HEADERS:
-                raise ExcelProcessError("來源範圍包含第一級至第四級結果欄，請調整資料範圍後再執行。")
-
-    def _clear_old_results(self, worksheet, level_columns: dict[str, int], end_row: int) -> None:
-        for col in level_columns.values():
-            if end_row >= 2:
-                worksheet.Range(worksheet.Cells(2, col), worksheet.Cells(end_row, col)).ClearContents()
-
-    def _scan_and_write(self, worksheet, worksheet_name: str, excel_range: ExcelRange, headers: list[tuple[int, str]], level_columns: dict[str, int]) -> ProcessStats:
-        stats = ProcessStats(worksheet_name=worksheet_name, actual_range=format_range(excel_range), scanned_rows=excel_range.data_row_count)
-        maximum = max(1, excel_range.data_row_count)
-        for row_index, row in enumerate(range(2, excel_range.end_row + 1), start=1):
-            row_results = {header: [] for header in LEVEL_HEADERS}
-            for col, source_header in headers:
-                cell = worksheet.Cells(row, col)
-                if is_blank(cell.Value):
-                    continue
-                stats.non_empty_cells += 1
-                color_index = self.get_cell_color_index(cell)
-                level_header = COLOR_TO_LEVEL.get(color_index)
-                if level_header is None:
-                    stats.ignored_color_cells += 1
-                    continue
-                row_results[level_header].append(source_header)
-                stats.level_counts[level_header] += 1
-            for level_header, names in row_results.items():
-                if names:
-                    worksheet.Cells(row, level_columns[level_header]).Value = "".join(f"{name}；" for name in names)
-            if row_index % 10 == 0 or row_index == maximum:
-                self.update_progress(row_index, maximum)
-        return stats
-
-    def _scan_custom_and_write(self, worksheet, worksheet_name: str, excel_range: ExcelRange, headers: list[tuple[int, str]], level_columns: dict[str, int], gender_col: int | None, rule_map: dict[int, list[CustomRule]]) -> CustomProcessStats:
-        stats = CustomProcessStats(worksheet_name=worksheet_name, actual_range=format_range(excel_range), scanned_rows=excel_range.data_row_count, applied_rules=sum(len(items) for items in rule_map.values()))
-        maximum = max(1, excel_range.data_row_count)
-        for row_index, row in enumerate(range(2, excel_range.end_row + 1), start=1):
-            row_results = {header: [] for header in LEVEL_HEADERS}
-            seen = {header: set() for header in LEVEL_HEADERS}
+    def _scan(self, worksheet, worksheet_name, area, headers, level_columns,
+              rule_map, gender_col, metabolic_cols, metabolic_level):
+        stats_args = dict(
+            worksheet_name=worksheet_name,
+            actual_range=format_range(replace(area, start_row=area.data_start_row)),
+            scanned_rows=area.data_row_count,
+        )
+        if rule_map is None:
+            stats = ProcessStats(**stats_args)
+        else:
+            stats = CustomProcessStats(**stats_args, applied_rules=sum(map(len, rule_map.values())))
+            headers = {col: header for col, header in headers.items() if col in rule_map}
+        if metabolic_cols:
+            stats.metabolic_counts = dict.fromkeys(("符合", "不符合", "待確認"), 0)
+        for index, row in enumerate(range(area.data_start_row, area.end_row + 1), 1):
+            results = {level: {} for level in LEVEL_HEADERS}
             gender = worksheet.Cells(row, gender_col).Value if gender_col else None
-            for col, source_header in headers:
-                if col not in rule_map:
-                    continue
-                value = worksheet.Cells(row, col).Value
+            for col, header in headers.items():
+                cell = worksheet.Cells(row, col)
+                value = cell.Value
                 if is_blank_value(value):
                     continue
                 stats.non_empty_cells += 1
-                result = evaluate_custom_level(value, gender, rule_map[col])
-                if result.numeric_conversion_failed:
-                    stats.numeric_conversion_failures += 1
-                if result.level is None:
-                    stats.unmatched_cells += 1
-                    continue
-                if source_header not in seen[result.level]:
-                    seen[result.level].add(source_header)
-                    row_results[result.level].append(source_header)
-                    stats.level_counts[result.level] += 1
-            for level_header, names in row_results.items():
+                if rule_map is None:
+                    level = COLOR_TO_LEVEL.get(self.get_cell_color_index(cell))
+                    stats.ignored_color_cells += level is None
+                else:
+                    match = evaluate_custom_level(value, gender, rule_map[col])
+                    level = match.level
+                    stats.numeric_conversion_failures += match.numeric_conversion_failed
+                    stats.unmatched_cells += level is None
+                if level:
+                    results[level][header] = None
+            if metabolic_cols:
+                values = {name: worksheet.Cells(row, col).Value for name, col in metabolic_cols.items()}
+                screening = screen_metabolic(values)
+                stats.metabolic_counts[screening.status] += 1
+                if screening.status == "符合":
+                    results[metabolic_level]["代謝症候群"] = None
+                elif screening.status == "待確認":
+                    self.log(f"第 {row} 列代謝症候群待確認：{'；'.join(screening.reasons)}")
+            for level, names in results.items():
                 if names:
-                    worksheet.Cells(row, level_columns[level_header]).Value = "".join(f"{name}；" for name in names)
-            if row_index % 10 == 0 or row_index == maximum:
-                self.update_progress(row_index, maximum)
+                    cell = worksheet.Cells(row, level_columns[level])
+                    text = "".join(f"{name}；" for name in names)
+                    # Excel 需要以單引號輸入可能被當成公式的表頭文字。
+                    cell.Value = "'" + text if text.startswith(("=", "+", "-", "@", "'")) else text
+                    stats.level_counts[level] += len(names)
+            if index % 10 == 0 or index == area.data_row_count:
+                self.update_progress(index, area.data_row_count)
         return stats
 
 
 class ExcelOrganizerApp(ctk.CTk):
-    """V2.0 雙模式 CustomTkinter GUI 主視窗。"""
+    """雙模式 CustomTkinter GUI 主視窗。"""
 
     def __init__(self) -> None:
         super().__init__()
@@ -611,6 +631,12 @@ class ExcelOrganizerApp(ctk.CTk):
         self.file_path_var = tk.StringVar()
         self.output_path_var = tk.StringVar()
         self.range_var = tk.StringVar(value=DEFAULT_RANGE)
+        self.data_start_var = tk.StringVar(value="2")
+        self.metabolic_enabled_var = tk.BooleanVar(value=False)
+        self.metabolic_level_var = tk.StringVar(value="第三級")
+        self.metabolic_mappings: dict[str, ColumnMapping] = {}
+        self.saved_settings = GradingSettings()
+        self.loading_headers_for = None
         self.worksheet_var = tk.StringVar()
         self.rules_path = default_rules_path()
         self.rules: list[CustomRule] = []
@@ -644,6 +670,36 @@ class ExcelOrganizerApp(ctk.CTk):
         ctk.CTkEntry(common, textvariable=self.output_path_var).grid(row=2, column=1, sticky="ew", pady=(6, 14))
         ctk.CTkButton(common, text="選擇輸出位置", width=110, command=self.select_output_file).grid(row=2, column=2, padx=(10, 18), pady=(6, 14))
 
+        range_controls = ctk.CTkFrame(common, fg_color="transparent")
+        range_controls.grid(row=3, column=0, columnspan=3, sticky="ew", padx=18)
+        ctk.CTkLabel(range_controls, text="分析資料範圍").pack(side="left", padx=(0, 10))
+        ctk.CTkEntry(range_controls, textvariable=self.range_var, width=170).pack(side="left", padx=(0, 18))
+        ctk.CTkLabel(range_controls, text="資料起始列").pack(side="left", padx=(0, 10))
+        start_row = ctk.CTkEntry(range_controls, textvariable=self.data_start_var, width=75)
+        start_row.pack(side="left")
+        start_row.bind("<FocusOut>", self._save_valid_settings)
+
+        metabolic_controls = ctk.CTkFrame(common, fg_color="transparent")
+        metabolic_controls.grid(row=4, column=0, columnspan=3, sticky="ew", padx=18, pady=(6, 10))
+        ctk.CTkCheckBox(
+            metabolic_controls, text="自動計算代謝症候群並納入分級",
+            variable=self.metabolic_enabled_var, command=self._metabolic_changed,
+        ).pack(side="left", padx=(0, 15))
+        ctk.CTkLabel(metabolic_controls, text="符合時列入").pack(side="left", padx=(0, 5))
+        self.metabolic_level_combo = ctk.CTkComboBox(
+            metabolic_controls, values=LEVEL_HEADERS, variable=self.metabolic_level_var,
+            state="disabled", width=100, command=self._save_valid_settings,
+        )
+        self.metabolic_level_combo.pack(side="left", padx=(0, 8))
+        self.metabolic_mapping_button = ctk.CTkButton(
+            metabolic_controls, text="欄位對應", width=88,
+            state="disabled", command=self._edit_metabolic_mapping,
+        )
+        self.metabolic_mapping_button.pack(side="left")
+        self.metabolic_mapping_summary = ctk.CTkLabel(
+            common, text="", anchor="w", justify="left", wraplength=820,
+        )
+
         self.tabs = ctk.CTkTabview(self, command=self._tab_changed)
         self.tabs.grid(row=2, column=0, sticky="ew", padx=24, pady=(0, 10))
         color_tab = self.tabs.add("依顏色分級")
@@ -666,17 +722,12 @@ class ExcelOrganizerApp(ctk.CTk):
     def _build_color_tab(self, tab) -> None:
         tab.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(tab, text="依 Excel 原生 ColorIndex 分級（保留 V1 判斷方式）").grid(row=0, column=0, columnspan=3, sticky="w", padx=12, pady=(8, 5))
-        ctk.CTkLabel(tab, text="分析資料範圍").grid(row=1, column=0, sticky="w", padx=12, pady=(3, 10))
-        ctk.CTkEntry(tab, textvariable=self.range_var).grid(row=1, column=1, sticky="ew", pady=(3, 10))
-        ctk.CTkLabel(tab, text="例：M1:R2000", text_color=("gray45", "gray65")).grid(row=1, column=2, padx=12, pady=(3, 10))
 
     def _build_custom_tab(self, tab) -> None:
         tab.grid_columnconfigure(0, weight=1)
         toolbar = ctk.CTkFrame(tab, fg_color="transparent")
-        toolbar.grid(row=0, column=0, sticky="ew", padx=8, pady=(6, 3)); toolbar.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(toolbar, text="分析資料範圍").grid(row=0, column=0, padx=(4, 8))
-        ctk.CTkEntry(toolbar, textvariable=self.range_var).grid(row=0, column=1, sticky="ew")
-        for index, (text, command) in enumerate((("備份規則", self.save_rules_dialog), ("載入規則", self.load_rules_dialog), ("匯出 Excel", self.export_rules_excel_dialog), ("匯入 Excel", self.import_rules_excel_dialog), ("規則總覽", self.show_rules_overview)), start=2):
+        toolbar.grid(row=0, column=0, sticky="ew", padx=8, pady=(6, 3))
+        for index, (text, command) in enumerate((("備份規則", self.save_rules_dialog), ("載入規則", self.load_rules_dialog), ("匯出 Excel", self.export_rules_excel_dialog), ("匯入 Excel", self.import_rules_excel_dialog), ("規則總覽", self.show_rules_overview))):
             ctk.CTkButton(toolbar, text=text, width=82, command=command).grid(row=0, column=index, padx=(6, 0))
         filters = ctk.CTkFrame(tab)
         filters.grid(row=1, column=0, sticky="ew", padx=8, pady=3)
@@ -697,7 +748,7 @@ class ExcelOrganizerApp(ctk.CTk):
         table_box.grid(row=2, column=0, sticky="ew", padx=8, pady=(0, 3)); table_box.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(table_box, text="規則列表（依實際 first match wins 順序）", font=ctk.CTkFont(weight="bold")).grid(row=0, column=0, sticky="w", padx=8, pady=4)
         columns = ("order", "column", "header", "gender", "operator", "condition", "level", "status")
-        self.rules_tree = ttk.Treeview(table_box, columns=columns, show="headings", height=7, selectmode="browse")
+        self.rules_tree = ttk.Treeview(table_box, columns=columns, show="headings", height=6, selectmode="browse")
         headings = ("順序", "欄位", "表頭", "性別", "判斷方式", "條件", "分級", "狀態")
         widths = (52, 58, 130, 62, 90, 150, 82, 170)
         for key, heading, width in zip(columns, headings, widths):
@@ -724,10 +775,12 @@ class ExcelOrganizerApp(ctk.CTk):
 
     def _load_default_rules(self) -> None:
         try:
-            self.rules, ignored = load_rules_with_legacy_info(self.rules_path)
+            self.rules, ignored, settings, _ = load_rule_document(self.rules_path)
+            self._set_settings(settings)
+            self.saved_settings = settings
         except ValueError as exc:
             self.rules = []
-            self.after(200, lambda: messagebox.showwarning("規則載入警告", f"{exc}\n將以空白規則啟動。"))
+            self.after(200, lambda error=str(exc): messagebox.showwarning("規則載入警告", f"{error}\n將以空白規則啟動。"))
         else:
             if ignored:
                 self.after(200, lambda: messagebox.showinfo("舊規則相容處理", f"已忽略 {ignored} 條舊版停用規則。"))
@@ -737,8 +790,8 @@ class ExcelOrganizerApp(ctk.CTk):
         if not hasattr(self, "rules_tree"):
             return
         self.rules_tree.delete(*self.rules_tree.get_children())
-        headers = {rule.column: self.worksheet_headers.get(column_letter_to_index(rule.column), "") or rule.header for rule in self.rules}
-        available = {column_index_to_letter(index) for index in self.worksheet_headers} if self.worksheet_headers else None
+        headers = {rule.column: rule.header or self.worksheet_headers.get(column_letter_to_index(rule.column), "") for rule in self.rules}
+        available = {column_index_to_letter(index): header for index, header in self.worksheet_headers.items()} if self.worksheet_headers else None
         self.rule_statuses = collect_rule_statuses(self.rules, available)
         indexes = filter_rule_indexes(
             self.rules, self.rule_statuses, headers, self.rule_search_var.get(),
@@ -799,7 +852,7 @@ class ExcelOrganizerApp(ctk.CTk):
 
     def _show_rule_editor(self, index: int | None) -> None:
         current = self.rules[index] if index is not None else None
-        window = ctk.CTkToplevel(self); window.title("編輯規則" if current else "新增規則"); window.geometry("480x500"); window.transient(self); window.grab_set()
+        window = ctk.CTkToplevel(self); window.title("編輯規則" if current else "新增規則"); window.geometry("540x535"); window.transient(self); window.grab_set()
         window.grid_columnconfigure(1, weight=1)
         column = tk.StringVar(value=(current.column if current else self._column_options()[0]))
         gender = tk.StringVar(value=current.gender if current else "共用")
@@ -813,12 +866,26 @@ class ExcelOrganizerApp(ctk.CTk):
         ctk.CTkLabel(window, text="性別").grid(row=1, column=0, padx=18, pady=8, sticky="w"); ctk.CTkComboBox(window, variable=gender, values=list(VALID_GENDERS), state="readonly").grid(row=1, column=1, padx=18, pady=8, sticky="ew")
         ctk.CTkLabel(window, text="判斷方式").grid(row=2, column=0, padx=18, pady=8, sticky="w")
         condition = ctk.CTkFrame(window, fg_color="transparent"); condition.grid(row=3, column=0, columnspan=2, sticky="ew", padx=12); condition.grid_columnconfigure(1, weight=1)
+        keyword_text = ["\n".join(current.keywords), "\n".join(current.exclude_keywords)] if current else ["", ""]
+        boxes = []
+
         def render(*_):
-            for child in condition.winfo_children(): child.destroy()
+            for index, box in enumerate(boxes):
+                keyword_text[index] = box.get("1.0", "end-1c")
+            boxes.clear()
+            for child in condition.winfo_children():
+                child.destroy()
             op = LABEL_TO_OPERATOR[operator.get()]
             if op == "range":
                 ctk.CTkLabel(condition, text="下限").grid(row=0, column=0, padx=6, pady=6); ctk.CTkEntry(condition, textvariable=minimum).grid(row=0, column=1, sticky="ew", padx=6, pady=6)
                 ctk.CTkLabel(condition, text="上限").grid(row=1, column=0, padx=6, pady=6); ctk.CTkEntry(condition, textvariable=maximum).grid(row=1, column=1, sticky="ew", padx=6, pady=6)
+            elif op in KEYWORD_OPERATORS:
+                for index, label in enumerate(("關鍵字（每行一個）", "排除關鍵字（選填）")):
+                    ctk.CTkLabel(condition, text=label).grid(row=index, column=0, padx=6, pady=6)
+                    box = ctk.CTkTextbox(condition, height=72)
+                    box.insert("1.0", keyword_text[index])
+                    box.grid(row=index, column=1, sticky="ew", padx=6, pady=6)
+                    boxes.append(box)
             else:
                 ctk.CTkLabel(condition, text="內容" if op == "exact" else "數值").grid(row=0, column=0, padx=6, pady=6); ctk.CTkEntry(condition, textvariable=value).grid(row=0, column=1, sticky="ew", padx=6, pady=6)
         ctk.CTkComboBox(window, variable=operator, values=list(LABEL_TO_OPERATOR), state="readonly", command=render).grid(row=2, column=1, padx=18, pady=8, sticky="ew"); render()
@@ -826,7 +893,22 @@ class ExcelOrganizerApp(ctk.CTk):
         def save() -> None:
             try:
                 column_name = column.get().split(" - ", 1)[0].strip().upper()
-                item = CustomRule(column_name, gender.get(), LABEL_TO_OPERATOR[operator.get()], level.get(), value=value.get(), minimum=minimum.get(), maximum=maximum.get(), header=current.header if current else "", note=current.note if current else ""); item.validate()
+                op = LABEL_TO_OPERATOR[operator.get()]
+                header = ""
+                if current and column.get() == current.column:
+                    header = current.header
+                elif re.fullmatch(r"[A-Z]{1,3}", column_name):
+                    header = self.worksheet_headers.get(column_letter_to_index(column_name), "")
+                item = CustomRule(
+                    column_name, gender.get(), op, level.get(),
+                    value=value.get() if op not in ("range", *KEYWORD_OPERATORS) else None,
+                    minimum=minimum.get() if op == "range" else None,
+                    maximum=maximum.get() if op == "range" else None,
+                    header=header, note=current.note if current else "",
+                    keywords=parse_keywords(boxes[0].get("1.0", "end-1c")) if boxes else [],
+                    exclude_keywords=parse_keywords(boxes[1].get("1.0", "end-1c")) if boxes else [],
+                )
+                item.validate()
             except (ValueError, KeyError) as exc:
                 messagebox.showerror("規則錯誤", str(exc), parent=window); return
             candidate_rules = list(self.rules)
@@ -854,9 +936,11 @@ class ExcelOrganizerApp(ctk.CTk):
         for conflict in conflicts:
             other_index = conflict.second_index if conflict.first_index == saved_index else conflict.first_index
             other = rules[other_index]
-            lines.append(f"衝突規則：{format_rule_condition(other)} → {other.level}")
+            lines.append(f"相關規則：{format_rule_condition(other)} → {other.level}")
             if conflict.is_same_condition:
                 lines.append("原因：相同條件被設定為不同分級。")
+            elif conflict.kind == "possible_keyword_match":
+                lines.append("提醒：關鍵字可能出現在同一份報告。")
             else:
                 lines.append("原因：兩條規則存在可同時符合的值。")
         if override_count:
@@ -895,23 +979,192 @@ class ExcelOrganizerApp(ctk.CTk):
             parent.grab_set()
         return result["confirmed"]
 
+    def _get_settings(self) -> GradingSettings:
+        return GradingSettings(
+            parse_start_row(self.data_start_var.get()),
+            self.metabolic_enabled_var.get(),
+            self.metabolic_level_var.get(),
+            dict(self.metabolic_mappings),
+        )
+
+    def _set_settings(self, settings: GradingSettings) -> None:
+        self.data_start_var.set(str(settings.data_start_row))
+        self.metabolic_enabled_var.set(settings.metabolic_enabled)
+        self.metabolic_level_var.set(settings.metabolic_level)
+        self.metabolic_mappings = dict(settings.metabolic_columns)
+        self._refresh_metabolic_controls()
+
+    def _save_valid_settings(self, _event=None) -> None:
+        try:
+            settings = self._get_settings()
+        except ValueError:
+            return
+        if settings != self.saved_settings:
+            self._auto_save()
+
+    def _metabolic_changed(self) -> None:
+        self._refresh_metabolic_controls()
+        self._save_valid_settings()
+
+    def _refresh_metabolic_controls(self) -> None:
+        enabled = self.metabolic_enabled_var.get()
+        self.metabolic_level_combo.configure(state="readonly" if enabled else "disabled")
+        self.metabolic_mapping_button.configure(state="normal" if enabled and self.worksheet_headers else "disabled")
+        if not enabled:
+            self.metabolic_mapping_summary.grid_remove()
+            return
+        headers = self.worksheet_headers
+        details = []
+        for name in METABOLIC_FIELDS:
+            stored = self.metabolic_mappings.get(name)
+            candidates = field_candidates(name, headers)
+            if stored and headers.get(column_letter_to_index(stored.column)) == stored.header and field_is_compatible(name, stored.header):
+                details.append(f"{name} {stored.column} 欄「{stored.header}」")
+            elif not stored and len(candidates) == 1:
+                col = candidates[0]
+                details.append(f"{name} {column_index_to_letter(col)} 欄「{headers[col]}」")
+            else:
+                details.append(f"{name} 待確認")
+        self.metabolic_mapping_summary.configure(text="　".join(details))
+        self.metabolic_mapping_summary.grid(row=5, column=0, columnspan=3, sticky="ew", padx=18, pady=(0, 8))
+
+    def _edit_metabolic_mapping(self) -> None:
+        headers = {col: name for col, name in self.worksheet_headers.items() if name and name not in NON_SOURCE_HEADERS}
+        labels = {f"{column_index_to_letter(col)} 欄 — {name}": col for col, name in headers.items()}
+        automatic = "依表頭自動辨識"
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("代謝症候群欄位對應")
+        dialog.geometry("620x435")
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(
+            dialog, text="請確認欄位含義及單位。腰圍使用 cm、血壓使用 mmHg、血液檢查使用 mg/dL。",
+            wraplength=570, justify="left",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=12)
+        variables = {}
+        for row, name in enumerate(METABOLIC_FIELDS, 1):
+            allowed = {label: col for label, col in labels.items() if field_is_compatible(name, headers[col])}
+            mapping = self.metabolic_mappings.get(name)
+            choices = field_candidates(name, headers)
+            suggested = f"（{column_index_to_letter(choices[0])} 欄 — {headers[choices[0]]}）" if len(choices) == 1 else "（待確認）"
+            options = [automatic + suggested, *allowed]
+            value = f"{mapping.column} 欄 — {mapping.header}" if mapping else options[0]
+            if mapping and value not in allowed:
+                value += "（與目前表頭不同）"
+                options.append(value)
+            variable = tk.StringVar(value=value)
+            variables[name] = variable
+            ctk.CTkLabel(dialog, text=name).grid(row=row, column=0, sticky="w", padx=14, pady=4)
+            ctk.CTkComboBox(dialog, variable=variable, values=options, state="readonly").grid(row=row, column=1, sticky="ew", padx=14, pady=4)
+
+        def apply():
+            selected = {}
+            for name, variable in variables.items():
+                option = variable.get()
+                col = labels.get(option)
+                if col and field_is_compatible(name, headers[col]):
+                    selected[name] = ColumnMapping(column_index_to_letter(col), headers[col])
+                elif not option.startswith(automatic):
+                    messagebox.showerror("欄位對應", f"請重新選擇「{name}」欄位。", parent=dialog)
+                    return
+                else:
+                    candidates = field_candidates(name, headers)
+                    if len(candidates) == 1:
+                        col = candidates[0]
+                        selected[name] = ColumnMapping(column_index_to_letter(col), headers[col])
+            try:
+                settings = replace(self._get_settings(), metabolic_columns=selected)
+                GradingSettings.from_dict(settings.to_dict())
+                save_rules(self.rules_path, self.rules, settings)
+            except (ValueError, OSError) as exc:
+                messagebox.showerror("無法儲存設定", str(exc), parent=dialog)
+                return
+            self._set_settings(settings)
+            self.saved_settings = settings
+            dialog.destroy()
+
+        ctk.CTkButton(dialog, text="確認對應", command=apply).grid(row=8, column=1, sticky="e", padx=14, pady=12)
+
+    def _settings_for_export(self) -> GradingSettings:
+        settings = self._get_settings()
+        if not settings.metabolic_enabled:
+            return settings
+        mappings = dict(settings.metabolic_columns)
+        used = {mapping.column for mapping in mappings.values()}
+        for name in METABOLIC_FIELDS:
+            candidates = field_candidates(name, self.worksheet_headers)
+            if name not in mappings and len(candidates) == 1:
+                col = candidates[0]
+                letter = column_index_to_letter(col)
+                if letter not in used:
+                    mappings[name] = ColumnMapping(letter, self.worksheet_headers[col])
+                    used.add(letter)
+        return replace(settings, metabolic_columns=mappings)
+
     def _auto_save(self) -> None:
-        try: save_rules(self.rules_path, self.rules)
-        except OSError as exc: self._append_log(f"[WARNING] 自動儲存規則失敗：{exc}")
+        try:
+            settings = self._get_settings()
+            save_rules(self.rules_path, self.rules, settings)
+            self.saved_settings = settings
+        except (ValueError, OSError) as exc:
+            self._append_log(f"[WARNING] 自動儲存規則失敗：{exc}")
 
     def save_rules_dialog(self) -> None:
         path = filedialog.asksaveasfilename(title="儲存規則", defaultextension=".json", filetypes=[("JSON", "*.json")], initialfile="custom_rules.json")
         if path:
-            try: save_rules(path, self.rules); self._append_log(f"[OK] 規則已儲存：{path}")
-            except OSError as exc: self.show_error_message(str(exc))
+            try:
+                save_rules(path, self.rules, self._settings_for_export())
+                self._append_log(f"[OK] 規則已儲存：{path}")
+            except (ValueError, OSError) as exc:
+                self.show_error_message(str(exc))
+
+    def _apply_rule_import(self, rules, settings) -> None:
+        previous_rules = self.rules
+        previous_settings = (self.data_start_var.get(), self.metabolic_enabled_var.get(),
+                             self.metabolic_level_var.get(), self.metabolic_mappings)
+        try:
+            self.rules = rules
+            self._set_settings(settings)
+            self._refresh_rules()
+            save_rules(self.rules_path, rules, settings)
+        except Exception:
+            self.rules = previous_rules
+            start, enabled, level, self.metabolic_mappings = previous_settings
+            self.data_start_var.set(start)
+            self.metabolic_enabled_var.set(enabled)
+            self.metabolic_level_var.set(level)
+            self._refresh_metabolic_controls()
+            self._refresh_rules()
+            raise
+        self.saved_settings = settings
+
+    def _describe_settings_import(self, settings):
+        try:
+            previous = self._get_settings().describe()
+        except ValueError:
+            previous = f"資料起始列目前無效（{self.data_start_var.get()}）。"
+        return f"目前設定\n{previous}\n\n匯入後設定\n{settings.describe()}"
 
     def load_rules_dialog(self) -> None:
         path = filedialog.askopenfilename(title="載入規則", filetypes=[("JSON", "*.json")])
-        if path:
-            try:
-                self.rules, ignored = load_rules_with_legacy_info(path); self._auto_save(); self._refresh_rules(); self._append_log(f"[OK] 已載入 {len(self.rules)} 條規則。")
-                if ignored: messagebox.showinfo("舊規則相容處理", f"已忽略 {ignored} 條舊版停用規則。")
-            except ValueError as exc: self.show_error_message(str(exc))
+        if not path:
+            return
+        try:
+            rules, ignored, settings, legacy = load_rule_document(path)
+            message = f"將以 JSON 中的 {len(rules)} 條規則取代目前規則。"
+            if legacy:
+                message += "\n舊版規則檔將採用相容預設值。"
+            if ignored:
+                message += f"\n已忽略 {ignored} 條舊版停用規則。"
+            message += "\n\n" + self._describe_settings_import(settings)
+            if not self._ask_confirmation("載入 JSON 規則及設定", message, "確認取代", "取消"):
+                return
+            self._apply_rule_import(rules, settings)
+        except Exception as exc:
+            self.show_error_message(f"規則載入失敗：{exc}")
+            return
+        self._append_log(f"[OK] 已載入 {len(self.rules)} 條規則及設定。")
 
     def export_rules_excel_dialog(self) -> None:
         """匯出正式規則順序，而不是目前列表的篩選結果。"""
@@ -921,10 +1174,12 @@ class ExcelOrganizerApp(ctk.CTk):
         filename = "自訂分級規則範本.xlsx" if template else f"自訂分級規則_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
         path = filedialog.asksaveasfilename(title="匯出規則 Excel", initialfile=filename, defaultextension=".xlsx", filetypes=[("Excel 活頁簿", "*.xlsx")])
         if not path: return
-        headers = {column_index_to_letter(index): value for index, value in self.worksheet_headers.items()}
         try:
-            (create_rule_excel_template if template else export_rules_to_excel)(path, *(() if template else (self.rules, headers)))
-        except (RuleExcelError, OSError) as exc:
+            selected = self.file_path_var.get()
+            if selected and Path(selected).exists() and Path(path).exists() and Path(selected).samefile(path):
+                raise RuleExcelError("規則 Excel 不可覆蓋所選的原始工作簿。")
+            export_rules_to_excel(path, self.rules, settings=self._settings_for_export())
+        except (RuleExcelError, ValueError, OSError) as exc:
             self.show_error_message(str(exc)); return
         self._append_log(f"[OK] 規則 Excel 已匯出：{path}")
         messagebox.showinfo("匯出完成", "空白規則範本已建立。" if template else f"已匯出 {len(self.rules)} 條規則。")
@@ -938,7 +1193,7 @@ class ExcelOrganizerApp(ctk.CTk):
         for row in result.rows:
             if row.rule and row.rule.header and self.worksheet_headers:
                 actual = self.worksheet_headers.get(column_letter_to_index(row.rule.column), "")
-                if actual and actual != row.rule.header:
+                if actual != row.rule.header:
                     row.warnings.append("規則表頭與目前資料 Excel 的實際表頭不同")
         self.show_import_preview(result)
 
@@ -949,6 +1204,7 @@ class ExcelOrganizerApp(ctk.CTk):
         summary = f"共讀取 {len(result.rows)} 條規則　正常：{normal}　警告：{warnings}　錯誤：{errors}"
         if result.ignored_legacy_disabled: summary += f"\n已忽略 {result.ignored_legacy_disabled} 條舊版停用規則。"
         if result.global_warnings: summary += "\n" + "；".join(result.global_warnings)
+        summary += "\n匯入後設定\n" + result.settings.describe()
         ctk.CTkLabel(window, text=summary, anchor="w", justify="left", font=ctk.CTkFont(weight="bold")).grid(row=0, column=0, sticky="ew", padx=14, pady=12)
         columns = ("row", "order", "column", "header", "gender", "operator", "condition", "level", "status", "detail")
         tree = ttk.Treeview(window, columns=columns, show="headings")
@@ -969,25 +1225,27 @@ class ExcelOrganizerApp(ctk.CTk):
         window.grab_set()
 
     def _confirm_excel_import(self, preview, result, mode: str) -> None:
+        if result.has_errors:
+            return
         imported = result.rules
         if mode == "replace":
-            message = "這將以 Excel 中的規則取代目前所有自訂分級規則。\n\n建議先使用『備份規則』建立備份。\n\n是否繼續？"
-            if not self._ask_confirmation("確定取代規則", message, "確定取代", "取消", preview): return
+            next_rules = imported
+            message = "這將以 Excel 中的規則取代目前所有自訂分級規則。"
+            action = "確定取代"
         else:
-            combined = list(self.rules) + imported; statuses = collect_rule_statuses(combined)
+            next_rules = [*self.rules, *imported]
+            statuses = collect_rule_statuses(deepcopy(next_rules))
             warning_count = sum(status.severity == "warning" for status in statuses)
-            message = f"合併後共有 {len(combined)} 條規則，重新檢查發現 {warning_count} 條警告規則。\n\n仍要合併嗎？"
-            if not self._ask_confirmation("合併規則確認", message, "仍然匯入", "取消", preview): return
-        backup = deepcopy(self.rules)
+            message = f"合併後共有 {len(next_rules)} 條規則，重新檢查發現 {warning_count} 條警告規則。"
+            action = "確定合併"
+        message += "\n\n" + self._describe_settings_import(result.settings)
+        if not self._ask_confirmation("匯入規則及設定", message, action, "取消", preview):
+            return
         try:
-            self.rules = imported if mode == "replace" else backup + imported
-            save_rules(self.rules_path, self.rules)
-            self._refresh_rules()
+            self._apply_rule_import(next_rules, result.settings)
         except Exception as exc:
-            self.rules = backup
-            try: save_rules(self.rules_path, backup)
-            except OSError: pass
-            self._refresh_rules(); self.show_error_message(f"規則匯入失敗，已恢復匯入前規則：{exc}"); return
+            self.show_error_message(f"規則匯入失敗，已恢復匯入前的規則及設定：{exc}")
+            return
         preview.destroy()
         warning_count = sum(bool(row.warnings) for row in result.rows)
         self._append_log(f"[OK] 成功匯入 {len(imported)} 條規則，目前共 {len(self.rules)} 條。")
@@ -1024,9 +1282,9 @@ class ExcelOrganizerApp(ctk.CTk):
 
     def _refresh_rules_overview(self) -> None:
         if self.rules_overview_window is None or not self.rules_overview_window.winfo_exists(): return
-        available = {column_index_to_letter(index) for index in self.worksheet_headers} if self.worksheet_headers else None
+        available = {column_index_to_letter(index): header for index, header in self.worksheet_headers.items()} if self.worksheet_headers else None
         statuses = collect_rule_statuses(self.rules, available)
-        headers = {rule.column: self.worksheet_headers.get(column_letter_to_index(rule.column), "") or rule.header for rule in self.rules}
+        headers = {rule.column: rule.header or self.worksheet_headers.get(column_letter_to_index(rule.column), "") for rule in self.rules}
         needle = self.overview_search_var.get().strip().casefold(); compact = needle.replace(" ", "")
         indexes = filter_rule_indexes(self.rules, statuses, headers, "", self.overview_gender_var.get(), self.overview_level_var.get(), self.overview_status_var.get())
         if needle:
@@ -1060,19 +1318,33 @@ class ExcelOrganizerApp(ctk.CTk):
     def select_excel_file(self) -> None:
         path = filedialog.askopenfilename(title="選擇 Excel 檔案", filetypes=[("Excel files", "*.xlsx *.xlsm *.xls")])
         if not path: return
-        self.file_path_var.set(path); self.output_path_var.set(default_output_path(path)); self._append_log("[INFO] 正在載入工作表名稱...")
+        self.file_path_var.set(path)
+        self.output_path_var.set(default_output_path(path))
+        self.worksheet_var.set("")
+        self.sheet_combo.configure(values=[])
+        self._worksheet_changed()
+        self._append_log("[INFO] 正在載入工作表名稱...")
         threading.Thread(target=self.load_worksheet_names, args=(path,), daemon=True).start()
 
     def load_worksheet_names(self, path: str) -> None:
-        try: self.message_queue.put(("sheets", ExcelProcessor().load_worksheet_names(path)))
+        try: self.message_queue.put(("sheets", (path, ExcelProcessor().load_worksheet_names(path))))
         except Exception as exc: self.message_queue.put(("error", str(exc)))
 
     def _worksheet_changed(self, _name: str | None = None) -> None:
-        if self.file_path_var.get() and self.worksheet_var.get(): threading.Thread(target=self._load_headers_worker, daemon=True).start()
+        key = (self.file_path_var.get(), self.worksheet_var.get())
+        self.worksheet_headers = {}
+        self._refresh_rules()
+        self._refresh_metabolic_controls()
+        self.loading_headers_for = key
+        if all(key):
+            threading.Thread(target=self._load_headers_worker, args=key, daemon=True).start()
 
-    def _load_headers_worker(self) -> None:
-        try: self.message_queue.put(("headers", ExcelProcessor().load_worksheet_info(self.file_path_var.get(), self.worksheet_var.get())))
-        except Exception as exc: self.message_queue.put(("error", str(exc)))
+    def _load_headers_worker(self, path, name) -> None:
+        try:
+            headers = ExcelProcessor().load_worksheet_info(path, name)
+            self.message_queue.put(("headers", ((path, name), headers)))
+        except Exception as exc:
+            self.message_queue.put(("header_error", ((path, name), str(exc))))
 
     def select_output_file(self) -> None:
         initial = self.output_path_var.get() or (default_output_path(self.file_path_var.get()) if self.file_path_var.get() else "整理完成.xlsx")
@@ -1085,41 +1357,122 @@ class ExcelOrganizerApp(ctk.CTk):
             conflicts = find_rule_conflicts(self.rules)
             if conflicts and not self._ask_confirmation(
                 "規則重疊確認",
-                f"目前共有 {len(conflicts)} 組可能重疊的規則。\n\n"
+                f"目前共有 {len(conflicts)} 組重疊或可能同時命中的規則。\n\n"
                 "繼續分析時將依規則排列順序，使用第一個符合的規則。\n\n"
                 "請確認是否繼續分析。",
                 "繼續分析",
                 "取消",
             ):
                 return
-        if os.path.abspath(self.file_path_var.get() or "") == os.path.abspath(self.output_path_var.get() or ""):
-            if not messagebox.askyesno("覆蓋確認", "輸出路徑與原始檔相同，確定要覆蓋嗎？"): return
-        self.start_button.configure(state="disabled"); self.progress.set(0)
+        path = self.file_path_var.get()
+        name = self.worksheet_var.get()
+        range_text = self.range_var.get()
+        output = self.output_path_var.get()
+        try:
+            settings = self._get_settings()
+            validate_range(range_text, settings.data_start_row)
+            ExcelProcessor()._validate_paths(path, output)
+            if not name:
+                raise ExcelProcessError("請選擇工作表。")
+        except (ValueError, OSError, ExcelProcessError) as exc:
+            self.show_error_message(str(exc))
+            return
+        self.start_button.configure(state="disabled")
+        self.progress.set(0)
         self._append_log(f"[INFO] 開始{mode}...")
-        args = (mode, self.file_path_var.get(), self.worksheet_var.get(), self.range_var.get(), self.output_path_var.get(), list(self.rules))
+        args = (mode, path, name, range_text, output, deepcopy(self.rules), settings)
         threading.Thread(target=self._worker_process, args=args, daemon=True).start()
 
-    def _worker_process(self, mode: str, file_path: str, worksheet_name: str, range_text: str, output_path: str, rules: list[CustomRule]) -> None:
-        processor = ExcelProcessor(lambda value, maximum: self.message_queue.put(("progress", (value, maximum))), lambda message: self.message_queue.put(("log", message)))
+    def _request_from_worker(self, kind, *args):
+        response = queue.Queue(maxsize=1)
+        self.message_queue.put((kind, (args, response)))
+        return response.get()
+
+    def _select_column_dialog(self, title, detail, candidates):
+        dialog = ctk.CTkToplevel(self)
+        dialog.title(title)
+        dialog.geometry("600x315")
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.grid_columnconfigure(0, weight=1)
+        dialog.grid_rowconfigure(0, weight=1)
+        text = ctk.CTkTextbox(dialog, wrap="word", height=110)
+        text.grid(row=0, column=0, sticky="nsew", padx=16, pady=12)
+        text.insert("1.0", detail + "\n\n若列出的欄位皆不合適，請取消並修正工作表或欄位設定。")
+        text.configure(state="disabled")
+        options = {label: col for col, label in candidates.items()}
+        selection = tk.StringVar(value=next(iter(options)) if len(options) == 1 else "請選擇欄位")
+        ctk.CTkComboBox(dialog, variable=selection, values=list(options), state="readonly").grid(row=1, column=0, sticky="ew", padx=16)
+        result = None
+
+        def accept():
+            nonlocal result
+            result = options.get(selection.get())
+            if result is not None:
+                dialog.destroy()
+
+        actions = ctk.CTkFrame(dialog, fg_color="transparent")
+        actions.grid(row=2, column=0, pady=12)
+        ctk.CTkButton(actions, text="確認欄位", command=accept).pack(side="left", padx=6)
+        ctk.CTkButton(actions, text="取消", command=dialog.destroy).pack(side="left", padx=6)
+        self.wait_window(dialog)
+        return result
+
+    def _worker_process(self, mode, file_path, worksheet_name, range_text, output_path, rules, settings):
+        processor = ExcelProcessor(
+            lambda value, maximum: self.message_queue.put(("progress", (value, maximum))),
+            lambda message: self.message_queue.put(("log", message)),
+        )
+        options = {
+            "choose": lambda *args: self._request_from_worker("choose_column", *args),
+            "confirm": lambda *args: self._request_from_worker("confirm_output", *args),
+        }
         try:
-            stats = processor.process_custom_data(file_path, worksheet_name, range_text, output_path, rules) if mode == "自訂分級" else processor.process_excel_data(file_path, worksheet_name, range_text, output_path)
+            if mode == "自訂分級":
+                stats = processor.process_custom_data(file_path, worksheet_name, range_text, output_path, rules, settings, **options)
+            else:
+                stats = processor.process_excel_data(file_path, worksheet_name, range_text, output_path, settings, **options)
             self.message_queue.put(("done", (mode, stats)))
-        except Exception as exc: self.message_queue.put(("error", str(exc)))
+        except Exception as exc:
+            self.message_queue.put(("process_error", str(exc)))
 
     def _poll_queue(self) -> None:
         while not self.message_queue.empty():
             kind, payload = self.message_queue.get()
             if kind == "sheets":
-                self.sheet_combo.configure(values=payload)
-                if payload: self.worksheet_var.set(payload[0]); self._worksheet_changed(payload[0])
+                path, sheets = payload
+                if path != self.file_path_var.get():
+                    continue
+                self.sheet_combo.configure(values=sheets)
+                if sheets:
+                    self.worksheet_var.set(sheets[0])
+                    self._worksheet_changed(sheets[0])
                 self._append_log("[OK] 工作表名稱載入完成。")
-            elif kind == "headers": self.worksheet_headers = payload; self._refresh_rules(); self._append_log("[OK] 第一列表頭載入完成。")
+            elif kind in {"headers", "header_error"}:
+                key, value = payload
+                if key != self.loading_headers_for or key != (self.file_path_var.get(), self.worksheet_var.get()):
+                    continue
+                if kind == "header_error":
+                    self.show_error_message(value)
+                else:
+                    self.worksheet_headers = value
+                    self._refresh_rules()
+                    self._refresh_metabolic_controls()
+                    self._append_log("[OK] 第一列表頭載入完成。")
+            elif kind in {"choose_column", "confirm_output"}:
+                args, response = payload
+                answer = None
+                try:
+                    answer = self._select_column_dialog(*args) if kind == "choose_column" else messagebox.askyesno(*args, parent=self)
+                finally:
+                    response.put(answer)
             elif kind == "progress":
                 value, maximum = payload; self.progress.set(value / maximum if maximum else 0)
             elif kind == "log": self._append_log("[INFO] " + payload)
             elif kind == "done":
                 mode, stats = payload; self.start_button.configure(state="normal"); self.progress.set(1); message = stats.to_message(); self._append_log(f"[OK] {mode}完成！\n{message}"); messagebox.showinfo("完成", f"{mode}完成！\n\n{message}")
-            elif kind == "error": self.start_button.configure(state="normal"); self.show_error_message(payload)
+            elif kind == "process_error": self.start_button.configure(state="normal"); self.show_error_message(payload)
+            elif kind == "error": self.show_error_message(payload)
         self.after(100, self._poll_queue)
 
     def _append_log(self, message: str) -> None:

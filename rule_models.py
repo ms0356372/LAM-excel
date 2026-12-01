@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from math import isfinite
+import re
 from typing import Any
 
 
 VALID_GENDERS = ("共用", "男", "女")
-VALID_OPERATORS = ("range", ">", ">=", "<", "<=", "exact")
+KEYWORD_OPERATORS = ("contains_any", "contains_all")
+VALID_OPERATORS = ("range", ">", ">=", "<", "<=", "exact", *KEYWORD_OPERATORS)
 VALID_LEVELS = ("第一級", "第二級", "第三級", "第四級")
 OPERATOR_LABELS = {
     "range": "區間",
@@ -16,8 +19,27 @@ OPERATOR_LABELS = {
     "<": "<",
     "<=": "<=",
     "exact": "完全相符",
+    "contains_any": "包含任一關鍵字",
+    "contains_all": "包含全部關鍵字",
 }
 LABEL_TO_OPERATOR = {label: operator for operator, label in OPERATOR_LABELS.items()}
+
+
+def parse_keywords(value: Any) -> list[str]:
+    """保留原始拼法及順序，忽略空白與大小寫重複詞。"""
+    if value is None:
+        return []
+    if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+        value = [str(value)]
+    if not isinstance(value, list) or any(not isinstance(word, str) for word in value):
+        raise ValueError("關鍵字必須為文字清單。")
+    words: dict[str, str] = {}
+    for entry in value:
+        for word in re.split(r"[；;\r\n]+", entry):
+            word = word.strip()
+            if word:
+                words.setdefault(word.casefold(), word)
+    return list(words.values())
 
 
 @dataclass
@@ -33,6 +55,8 @@ class CustomRule:
     maximum: float | None = None
     header: str = ""
     note: str = ""
+    keywords: list[str] = field(default_factory=list)
+    exclude_keywords: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.column = str(self.column).strip().upper()
@@ -43,7 +67,7 @@ class CustomRule:
         self.note = str(self.note or "").strip()
 
     def validate(self) -> None:
-        if not self.column.isalpha() or not 1 <= len(self.column) <= 3:
+        if not re.fullmatch(r"[A-Z]{1,3}", self.column):
             raise ValueError("規則來源欄位格式錯誤。")
         column_number = 0
         for char in self.column:
@@ -63,6 +87,11 @@ class CustomRule:
                 raise ValueError("區間下限不可大於上限。")
         elif self.operator in {">", ">=", "<", "<="}:
             self.value = _number(self.value, "比較數值")
+        elif self.operator in KEYWORD_OPERATORS:
+            self.keywords = parse_keywords(self.keywords)
+            self.exclude_keywords = parse_keywords(self.exclude_keywords)
+            if not self.keywords:
+                raise ValueError("請至少輸入一個關鍵字。")
         elif self.value is None or str(self.value).strip() == "":
             raise ValueError("完全相符的內容不可空白。")
 
@@ -85,6 +114,7 @@ class CustomRule:
             minimum=data.get("minimum", data.get("min")),
             maximum=data.get("maximum", data.get("max")),
             header=data.get("header", ""), note=data.get("note", ""),
+            keywords=data.get("keywords", []), exclude_keywords=data.get("exclude_keywords", []),
         )
         rule.validate()
         return rule
@@ -96,8 +126,11 @@ def _number(value: Any, name: str) -> float:
             value = value.strip()
         if value == "" or value is None or isinstance(value, bool):
             raise ValueError
-        return float(value)
-    except (TypeError, ValueError) as exc:
+        number = float(value)
+        if not isfinite(number):
+            raise ValueError
+        return number
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{name}必須是數字。") from exc
 
 
@@ -112,4 +145,8 @@ def format_rule_condition(rule: CustomRule) -> str:
         return f"{_display_number(rule.minimum)} ～ {_display_number(rule.maximum)}"
     if rule.operator == "exact":
         return f"完全相符：{str(rule.value).strip()}"
+    if rule.operator in KEYWORD_OPERATORS:
+        terms = "；".join(rule.keywords)
+        excluded = "；".join(rule.exclude_keywords)
+        return f"{terms}（排除：{excluded}）" if excluded else terms
     return f"{rule.operator} {_display_number(rule.value)}"

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import inf
+from math import inf, isfinite
 from typing import Any, Iterable
 
-from rule_models import CustomRule
+from rule_models import KEYWORD_OPERATORS, CustomRule
 
 
 NUMERIC_OPERATORS = {"range", ">", ">=", "<", "<="}
@@ -43,9 +43,37 @@ def to_number(value: Any) -> float | None:
     if isinstance(value, bool) or is_blank_value(value):
         return None
     try:
-        return float(value.strip() if isinstance(value, str) else value)
-    except (TypeError, ValueError):
+        number = float(value.strip() if isinstance(value, str) else value)
+        return number if isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _positions(text: str, term: str):
+    start = text.find(term)
+    while start != -1:
+        yield start
+        start = text.find(term, start + 1)
+
+
+def _matches_keywords(value: Any, rule: CustomRule) -> bool:
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+        return False
+    text = str(value).casefold()
+    spans = []
+    for word in rule.exclude_keywords:
+        term = word.casefold()
+        spans.extend((start, start + len(term)) for start in _positions(text, term))
+
+    def matches(word):
+        term = word.casefold()
+        return any(
+            not any(left <= start and start + len(term) <= right for left, right in spans)
+            for start in _positions(text, term)
+        )
+
+    match = all if rule.operator == "contains_all" else any
+    return bool(rule.keywords) and match(matches(word) for word in rule.keywords)
 
 
 def evaluate_rule(value: Any, rule: CustomRule) -> bool:
@@ -54,6 +82,8 @@ def evaluate_rule(value: Any, rule: CustomRule) -> bool:
         return False
     if rule.operator == "exact":
         return str(value).strip() == str(rule.value).strip()
+    if rule.operator in KEYWORD_OPERATORS:
+        return _matches_keywords(value, rule)
     number = to_number(value)
     if number is None:
         return False
@@ -94,11 +124,22 @@ def rules_have_same_condition(first: CustomRule, second: CustomRule) -> bool:
         return float(first.minimum) == float(second.minimum) and float(first.maximum) == float(second.maximum)
     if first.operator == "exact":
         return str(first.value).strip() == str(second.value).strip()
+    if first.operator in KEYWORD_OPERATORS:
+        return (
+            {term.casefold() for term in first.keywords} == {term.casefold() for term in second.keywords}
+            and {term.casefold() for term in first.exclude_keywords} == {term.casefold() for term in second.exclude_keywords}
+        )
     return float(first.value) == float(second.value)
 
 
 def rules_overlap(first: CustomRule, second: CustomRule) -> bool:
     """精確判斷兩條規則是否存在至少一個可同時符合的值。"""
+    if first.operator in KEYWORD_OPERATORS or second.operator in KEYWORD_OPERATORS:
+        if first.operator == "exact":
+            return evaluate_rule(str(first.value).strip(), second)
+        if second.operator == "exact":
+            return evaluate_rule(str(second.value).strip(), first)
+        return rules_have_same_condition(first, second)
     if first.operator == "exact" and second.operator == "exact":
         return str(first.value).strip() == str(second.value).strip()
     if first.operator == "exact":
@@ -127,9 +168,11 @@ def find_rule_conflicts(rules: list[CustomRule]) -> list[RuleConflict]:
             second = rules[second_index]
             if first.column != second.column or first.gender != second.gender:
                 continue
-            if not rules_overlap(first, second):
-                continue
             same_condition = rules_have_same_condition(first, second)
+            if not rules_overlap(first, second):
+                if first.operator in KEYWORD_OPERATORS and second.operator in KEYWORD_OPERATORS:
+                    conflicts.append(RuleConflict(first_index, second_index, "possible_keyword_match"))
+                continue
             if same_condition and first.level == second.level:
                 kind = "duplicate"
             elif same_condition:
