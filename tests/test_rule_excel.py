@@ -17,7 +17,7 @@ def test_export_format_values_and_validation(tmp_path):
     export_rules_to_excel(path, rules)
     wb = load_workbook(path); ws = wb["規則"]
     assert tuple(c.value for c in ws[1]) == HEADERS
-    assert ws.freeze_panes == "A2" and ws.auto_filter.ref == "A1:K3"
+    assert ws.freeze_panes == "A2" and ws.auto_filter.ref == "A1:L3"
     assert ws["F2"].value == 1 and ws["G2"].value == 10
     assert ws["H3"].value == "++"
     assert len(ws.data_validations.dataValidation) == 3
@@ -52,18 +52,18 @@ def test_import_errors(tmp_path, row, message):
 
 
 def test_missing_headers_and_conflict_warnings(tmp_path):
-    path = tmp_path / "missing.xlsx"; write_rows(path, [], HEADERS[:-3])
+    path = tmp_path / "missing.xlsx"; write_rows(path, [], HEADERS[:8])
     with pytest.raises(RuleExcelError, match="缺少欄位"): parse_rules_excel(path)
     path = tmp_path / "overlap.xlsx"
     write_rows(path, [[1, "M", "BMI", "共用", ">", None, None, 10, "第一級"], [1, "M", "BMI", "共用", ">", None, None, 20, "第二級"]])
     result = parse_rules_excel(path)
     assert all(row.severity == "warning" for row in result.rows)
     assert any("規則重疊" in row.warnings for row in result.rows)
-    assert any("順序重複" in row.warnings for row in result.rows)
+    assert all("順序重複，匯入後將重新編號" in row.warnings for row in result.rows)
 
 
 def test_old_excel_enabled_column_is_compatible(tmp_path):
-    old_headers = ("啟用",) + HEADERS
+    old_headers = ("啟用",) + HEADERS[:-1]
     path = tmp_path / "old.xlsx"
     write_rows(path, [["是", 1, "M", "BMI", "共用", ">=", None, None, 27, "第三級"], ["否", 2, "N", "腰圍", "男", ">=", None, None, 90, "第三級"]], old_headers)
     result = parse_rules_excel(path)

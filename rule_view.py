@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Mapping
 
 from rule_engine import find_override_pairs, find_rule_conflicts
 from rule_models import OPERATOR_LABELS, CustomRule, format_rule_condition
@@ -23,7 +24,7 @@ class RuleStatus:
 
 
 def collect_rule_statuses(
-    rules: list[CustomRule], available_columns: set[str] | None = None
+    rules: list[CustomRule], available_columns: set[str] | Mapping[str, str] | None = None
 ) -> list[RuleStatus]:
     """以既有衝突檢查結果建立每條規則共用的顯示狀態。"""
     messages: list[list[str]] = [[] for _ in rules]
@@ -50,6 +51,7 @@ def collect_rule_statuses(
             "duplicate": "完全重複",
             "same_condition": "相同條件不同分級",
             "overlap": "規則重疊",
+            "possible_keyword_match": "關鍵字可能同時出現，依規則順序判定",
         }[conflict.kind]
         for valid_index in (conflict.first_index, conflict.second_index):
             index = original_indexes[valid_index]
@@ -69,6 +71,14 @@ def collect_rule_statuses(
             if rule.column not in available_columns:
                 messages[index].append("欄位不存在")
                 severities[index] = "error"
+            elif isinstance(available_columns, Mapping):
+                actual = available_columns[rule.column]
+                if rule.header and rule.header != actual:
+                    messages[index].append(f"預期表頭「{rule.header}」，實際為「{actual or '空白'}」")
+                elif not rule.header:
+                    messages[index].append("未保存表頭，執行時依欄位字母")
+                if messages[index] and severities[index] == "normal":
+                    severities[index] = "warning"
 
     return [RuleStatus(severities[index], tuple(items)) for index, items in enumerate(messages)]
 
