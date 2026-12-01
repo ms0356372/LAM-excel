@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from math import inf, isfinite
 from typing import Any, Iterable
 
-from rule_models import KEYWORD_OPERATORS, CustomRule
+from rule_models import KEYWORD_OPERATORS, CustomRule, Prerequisite
+from source_location import normalized_header
 
 
 NUMERIC_OPERATORS = {"range", ">", ">=", "<", "<="}
@@ -56,7 +57,7 @@ def _positions(text: str, term: str):
         start = text.find(term, start + 1)
 
 
-def _matches_keywords(value: Any, rule: CustomRule) -> bool:
+def _matches_keywords(value: Any, rule: CustomRule | Prerequisite) -> bool:
     if not isinstance(value, (str, int, float)) or isinstance(value, bool):
         return False
     text = str(value).casefold()
@@ -76,7 +77,7 @@ def _matches_keywords(value: Any, rule: CustomRule) -> bool:
     return bool(rule.keywords) and match(matches(word) for word in rule.keywords)
 
 
-def evaluate_rule(value: Any, rule: CustomRule) -> bool:
+def evaluate_rule(value: Any, rule: CustomRule | Prerequisite) -> bool:
     """判斷單一值是否符合規則；數值轉換失敗安全地回傳 False。"""
     if is_blank_value(value):
         return False
@@ -160,15 +161,48 @@ def rules_overlap(first: CustomRule, second: CustomRule) -> bool:
     return first_contains and second_contains
 
 
+def _same_source(first, second) -> bool:
+    if first.header and second.header and normalized_header(first.header) != normalized_header(second.header):
+        return False
+    if first.column and second.column:
+        return first.column == second.column
+    return bool(first.header and second.header)
+
+
+def _same_group(first, second) -> bool:
+    if first.item_id or second.item_id:
+        return bool(first.item_id) and first.item_id == second.item_id
+    return _same_source(first, second)
+
+
+def _prerequisite_relation(first, second) -> str:
+    if first is None and second is None:
+        return "same"
+    if first is None or second is None or not _same_source(first, second):
+        return "possible"
+    if rules_have_same_condition(first, second):
+        return "same"
+    if first.operator not in KEYWORD_OPERATORS and second.operator not in KEYWORD_OPERATORS:
+        if not rules_overlap(first, second):
+            return "exclusive"
+    return "possible"
+
+
 def find_rule_conflicts(rules: list[CustomRule]) -> list[RuleConflict]:
     """只比較相同欄位、相同性別群組內的規則。"""
     conflicts: list[RuleConflict] = []
     for first_index, first in enumerate(rules):
         for second_index in range(first_index + 1, len(rules)):
             second = rules[second_index]
-            if first.column != second.column or first.gender != second.gender:
+            if not _same_group(first, second) or first.gender != second.gender:
                 continue
-            same_condition = rules_have_same_condition(first, second)
+            relation = _prerequisite_relation(first.prerequisite, second.prerequisite)
+            if relation == "exclusive":
+                continue
+            if not _same_source(first, second):
+                conflicts.append(RuleConflict(first_index, second_index, "possible_conditional_match"))
+                continue
+            same_condition = relation == "same" and rules_have_same_condition(first, second)
             if not rules_overlap(first, second):
                 if first.operator in KEYWORD_OPERATORS and second.operator in KEYWORD_OPERATORS:
                     conflicts.append(RuleConflict(first_index, second_index, "possible_keyword_match"))
@@ -178,7 +212,7 @@ def find_rule_conflicts(rules: list[CustomRule]) -> list[RuleConflict]:
             elif same_condition:
                 kind = "same_condition"
             else:
-                kind = "overlap"
+                kind = "overlap" if relation == "same" else "possible_conditional_match"
             conflicts.append(RuleConflict(first_index, second_index, kind))
     return conflicts
 
@@ -190,7 +224,9 @@ def find_override_pairs(rules: list[CustomRule]) -> list[tuple[int, int]]:
         if specific.gender not in {"男", "女"}:
             continue
         for common_index, common in enumerate(rules):
-            if common.gender == "共用" and specific.column == common.column and rules_overlap(specific, common):
+            if (common.gender == "共用" and _same_group(specific, common) and _same_source(specific, common)
+                    and _prerequisite_relation(specific.prerequisite, common.prerequisite) == "same"
+                    and rules_overlap(specific, common)):
                 pairs.append((specific_index, common_index))
     return pairs
 
