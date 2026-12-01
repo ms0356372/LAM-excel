@@ -1,6 +1,7 @@
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from openpyxl import Workbook, load_workbook
@@ -9,7 +10,7 @@ from openpyxl.styles import PatternFill
 from config_manager import ColumnMapping, GradingSettings, save_rules
 from main import ExcelOrganizerApp, ExcelProcessError, ExcelProcessor, validate_range
 from rule_excel import ImportResult, ImportRow
-from rule_models import VALID_LEVELS, CustomRule
+from rule_models import VALID_LEVELS, CustomRule, ExamItem, Prerequisite
 
 
 class SheetMock:
@@ -64,7 +65,7 @@ class CellMock:
 
 @pytest.fixture
 def setup_workbook(tmp_path, monkeypatch):
-    def create(rows, colors=None):
+    def create(rows, colors=None, existing_review=False):
         source, output = tmp_path / "source.xlsx", tmp_path / "result.xlsx"
         book = Workbook()
         book.active.title = SheetMock.Name
@@ -72,6 +73,8 @@ def setup_workbook(tmp_path, monkeypatch):
             book.active.append(row)
         book.active["C2"].fill = PatternFill("solid", fgColor="F0A012")
         book.create_sheet("未處理")["A1"] = "=1+2"
+        if existing_review:
+            book.create_sheet("待人工確認")["A1"] = "保留原工作表"
         book.save(source)
         processor = ExcelProcessor(log_callback=Mock())
 
@@ -86,8 +89,55 @@ def setup_workbook(tmp_path, monkeypatch):
                 assert Path(path) != source
                 workbook.save(path)
 
+            sheets = MagicMock()
+            sheets.Item.side_effect = lambda index: SimpleNamespace(Name=workbook.worksheets[index - 1].title)
+            sheets.Count = len(workbook.worksheets)
+            sheets.__iter__ = Mock(side_effect=lambda: iter(SimpleNamespace(Name=name) for name in workbook.sheetnames))
+            worksheets = MagicMock()
+            worksheets.__iter__ = Mock(side_effect=lambda: iter([sheet]))
+
+            class ReviewSheetMock:
+                Rows = SimpleNamespace(Count=1048576)
+
+                def __init__(self, target):
+                    self.target = target
+
+                @property
+                def Name(self):
+                    return self.target.title
+
+                @Name.setter
+                def Name(self, name):
+                    self.target.title = name
+
+                def Cells(self, row, col):
+                    return row, col
+
+                def Range(self, first, last):
+                    target = self.target
+
+                    class ReviewRange:
+                        @property
+                        def Value(self):
+                            raise AssertionError("僅寫入")
+
+                        @Value.setter
+                        def Value(self, values):
+                            assert (len(values), len(values[0])) == (last[0] - first[0] + 1, last[1] - first[1] + 1)
+                            for row, data in enumerate(values, first[0]):
+                                for col, value in enumerate(data, first[1]):
+                                    cell = target.cell(row, col)
+                                    if isinstance(value, str) and value.startswith("'"):
+                                        cell.value = value[1:]
+                                        cell.data_type = "s"
+                                    else:
+                                        cell.value = value
+
+                    return ReviewRange()
+
+            worksheets.Add.side_effect = lambda **kwargs: ReviewSheetMock(workbook.create_sheet())
             processor.workbook = SimpleNamespace(
-                Worksheets=[sheet], Close=lambda **_: workbook.close(), SaveAs=save_as,
+                Worksheets=worksheets, Sheets=sheets, Close=lambda **_: workbook.close(), SaveAs=save_as,
             )
 
         monkeypatch.setattr(processor, "_open_excel", open_excel)
@@ -329,3 +379,125 @@ def test_import_transaction_confirmation_rollback_and_success(tmp_path, monkeypa
     app._ask_confirmation.reset_mock()
     handler(app, preview, result, mode)
     app._ask_confirmation.assert_not_called()
+
+
+def test_conditional_header_only_execution_review_and_safe_excel_opt_in(setup_workbook):
+    from test_conditional_grading import XRAY_ITEM, rule, xray_rules
+
+    rows = [
+        ["工號", "胸部Ｘ光評語", " *血糖 ", "胸部X光結果", "腰圍"],
+        ["參考值", None, "原樣", None, "原樣"],
+        ["E01", "輕微胸椎側彎、疑有肺部小結節", 50, "異常", 7],
+        ["E02", "=合成未分類", "無法解析", "異常", 7],
+        ["E03", "測試用第四級病灶", 300, "無明顯異樣", 17],
+        ["E04", None, None, None, None],
+        ["E05", "測試用第四級病灶", "未檢查", None, None],
+    ]
+    processor, source, output = setup_workbook(rows, existing_review=True)
+    workbook = load_workbook(source)
+    workbook.active["B4"].data_type = "s"
+    workbook.save(source)
+    workbook.close()
+    original_bytes = source.read_bytes()
+    rules = [*xray_rules(), rule("血糖", ">", "第三級", value=100), rule("腰圍", ">", "第四級", value=9)]
+    rules[-1].item_id = "waist"
+    settings = GradingSettings(
+        3, default_fallback="第一級",
+        exam_items={"xray": XRAY_ITEM, "waist": ExamItem("waist", header="腰圍", fallback="不分級")},
+    )
+    args = (str(source), SheetMock.Name, "A1:E7", str(output), rules)
+    stats = processor.process_custom_data(*args, settings, choose=Mock(side_effect=AssertionError("唯一表頭不應詢問")))
+    assert len(stats.reviews) == 3
+    assert {entry.row for entry in stats.reviews} == {4, 7}
+    assert all("E0" not in entry.value for entry in stats.reviews)
+    assert source.read_bytes() == original_bytes
+    assert rules[0].column == ""
+    book = load_workbook(output)
+    assert book.sheetnames == [SheetMock.Name, "未處理", "待人工確認"]
+    assert book["待人工確認"]["A1"].value == "保留原工作表"
+    graded = list(book.active.iter_rows(min_row=2, min_col=6, max_col=9, values_only=True))
+    assert graded == [
+        (None, None, None, None),
+        ("*血糖；", "胸部X光；", None, None),
+        (None, None, None, None),
+        ("胸部X光；", None, "*血糖；", "腰圍；"),
+        (None, None, None, None),
+        (None, None, None, None),
+    ]
+    book.close()
+    processor.process_custom_data(*args, replace(settings, review_sheet=True), confirm=lambda *_: True)
+    book = load_workbook(output)
+    review = book["待人工確認 (2)"]
+    assert review.max_row == 4 and review["A1"].value == "工作表"
+    assert review["A2"].value == SheetMock.Name
+    assert any(cell.value == "=合成未分類" and cell.data_type == "s" for cell in review["E"])
+    assert all("=合成未分類" not in call.args[0] for call in processor.log_callback.call_args_list)
+    assert book["待人工確認"]["A1"].value == "保留原工作表"
+    assert book["未處理"]["A1"].value == "=1+2"
+    book.close()
+
+
+def test_prerequisite_outside_range_or_missing(setup_workbook):
+    processor, source, output = setup_workbook([["分析結果", "前置"], [22, 9]])
+    rule = CustomRule("", "共用", ">", "第四級", header="分析結果", value=20,
+                      prerequisite=Prerequisite(header="缺少的欄位", operator=">", value=5))
+    args = (str(source), SheetMock.Name, "A1:A2", str(output), [rule])
+    with pytest.raises(ExcelProcessError, match="前置條件.*找不到表頭"):
+        processor.process_custom_data(*args)
+    assert not output.exists()
+    rule.prerequisite.header = "前置"
+    stats = processor.process_custom_data(*args)
+    assert stats.level_counts["第四級"] == 1
+
+
+def test_ambiguous_header_only_requires_explicit_selection(setup_workbook):
+    processor, source, output = setup_workbook([["檢驗", "檢驗"], [1, 22]])
+    rule = CustomRule("", "共用", ">", "第四級", header="檢驗", value=20)
+    args = (str(source), SheetMock.Name, "A1:B2", str(output), [rule])
+    with pytest.raises(ExcelProcessError, match="多個候選"):
+        processor.process_custom_data(*args)
+    with pytest.raises(ExcelProcessError, match="尚未確認"):
+        processor.process_custom_data(*args, choose=lambda *_: None)
+    assert not output.exists()
+    stats = processor.process_custom_data(*args, choose=lambda *_: 2)
+    assert stats.level_counts["第四級"] == 1
+    assert rule.column == ""
+
+
+def test_excel_merge_rejects_conflicting_item_ids_and_preserves_other_items(tmp_path, monkeypatch):
+    existing = ExamItem("xray", header="X", decision="highest")
+    app = SimpleNamespace(
+        rules=[], advanced_settings=GradingSettings(exam_items={"xray": existing}),
+        _describe_settings_import=Mock(return_value="設定"), _ask_confirmation=Mock(return_value=True),
+        _apply_rule_import=Mock(), show_error_message=Mock(), _append_log=Mock(),
+    )
+    preview = Mock()
+    handler = ExcelOrganizerApp._confirm_excel_import
+    conflicting = ImportResult([], settings=GradingSettings(exam_items={"xray": replace(existing, decision="first_match")}))
+    handler(app, preview, conflicting, "merge")
+    app._ask_confirmation.assert_not_called()
+    app._apply_rule_import.assert_not_called()
+    assert "xray" in app.show_error_message.call_args.args[0]
+
+    compatible = ImportResult([], settings=GradingSettings(exam_items={"new": ExamItem("new", header="Y")}))
+    monkeypatch.setattr("main.messagebox.showinfo", Mock())
+    handler(app, preview, compatible, "merge")
+    assert set(app._apply_rule_import.call_args.args[1].exam_items) == {"xray", "new"}
+
+
+def test_existing_rule_uses_unique_configured_item_without_duplicates(setup_workbook):
+    processor, source, output = setup_workbook([["檢驗"], [4], [20]])
+    rule = CustomRule("", "共用", ">", "第三級", header="檢驗", value=10)
+    item = ExamItem("configured", header="檢驗", output_name="項目", fallback="第一級")
+    args = (str(source), SheetMock.Name, "A1:A3", str(output), [rule])
+    conflicting = ExamItem("another", header="檢驗")
+    with pytest.raises(ExcelProcessError, match="有多個檢查項目"):
+        processor.process_custom_data(*args, GradingSettings(exam_items={"configured": item, "another": conflicting}))
+    assert not output.exists()
+    stats = processor.process_custom_data(*args, GradingSettings(exam_items={"configured": item}))
+    assert stats.level_counts["第一級"] == 1 and stats.level_counts["第三級"] == 1
+    workbook = load_workbook(output)
+    assert workbook.active["B2"].value == "項目；"
+    assert workbook.active["B3"].value is None
+    assert workbook.active["D3"].value == "項目；"
+    workbook.close()
