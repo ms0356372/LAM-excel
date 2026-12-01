@@ -29,6 +29,7 @@ from config_manager import (
     EXCEL_MAX_COLUMNS, EXCEL_MAX_ROWS, ColumnMapping, GradingSettings,
     default_rules_path, load_rule_document, parse_start_row, save_rules, validate_rule_links,
 )
+from data_rows import WorksheetValues, has_values, is_metadata
 from item_engine import REVIEW_HEADERS, BoundItem, BoundRule, ReviewEntry, evaluate_item
 from source_location import locate_source
 from metabolic_engine import METABOLIC_FIELDS, field_candidates, field_is_compatible, screen_metabolic
@@ -47,7 +48,7 @@ from rule_models import (
     format_rule_condition, format_rule_details, normalize_column,
     parse_keywords,
 )
-from rule_view import collect_rule_statuses, filter_rule_indexes, rule_search_text
+from rule_view import STATUS_COLORS, STATUS_LABELS, collect_rule_statuses, filter_rule_indexes, rule_search_text, status_summary
 from rule_excel import (
     RuleExcelError, export_rules_to_excel,
     parse_rules_excel,
@@ -59,7 +60,7 @@ ctk.set_default_color_theme("blue")
 
 
 DEFAULT_RANGE = "M1:R2000"
-APP_VERSION = "2.2"
+APP_VERSION = "2.2.1"
 LEVEL_HEADERS = list(VALID_LEVELS)
 LEVEL_ALIASES = {name: level for level in LEVEL_HEADERS for name in (level, level[1:])}
 NON_SOURCE_HEADERS = {"管理級數", "總評", *LEVEL_ALIASES}
@@ -148,6 +149,9 @@ class ProcessStats:
     worksheet_name: str = ""
     actual_range: str = ""
     scanned_rows: int = 0
+    configured_range: str = ""
+    valid_rows: int = 0
+    skipped_rows: int = 0
     non_empty_cells: int = 0
     level_counts: dict[str, int] = field(default_factory=lambda: {name: 0 for name in LEVEL_HEADERS})
     ignored_color_cells: int = 0
@@ -164,8 +168,10 @@ class ProcessStats:
     def to_message(self) -> str:
         return (
             f"實際處理的工作表名稱：{self.worksheet_name}\n"
+            f"設定範圍：{self.configured_range}\n"
             f"實際處理的範圍：{self.actual_range}\n"
             f"掃描的資料列數：{self.scanned_rows}\n"
+            f"有效資料：{self.valid_rows} 列｜略過：{self.skipped_rows} 列\n"
             f"掃描的非空白儲存格數：{self.non_empty_cells}\n"
             f"第一級寫入項目數：{self.level_counts['第一級']}\n"
             f"第二級寫入項目數：{self.level_counts['第二級']}\n"
@@ -185,8 +191,10 @@ class CustomProcessStats(ProcessStats):
     def to_message(self) -> str:
         return (
             f"實際處理的工作表名稱：{self.worksheet_name}\n"
+            f"設定範圍：{self.configured_range}\n"
             f"實際處理的範圍：{self.actual_range}\n"
             f"掃描的資料列數：{self.scanned_rows}\n"
+            f"有效資料：{self.valid_rows} 列｜略過：{self.skipped_rows} 列\n"
             f"掃描的非空白儲存格數：{self.non_empty_cells}\n"
             f"套用規則數：{self.applied_rules}\n"
             f"第一級項目數：{self.level_counts['第一級']}\n"
@@ -308,14 +316,14 @@ class ExcelProcessor:
         }
 
     def process_excel_data(self, file_path, worksheet_name, range_text, output_path,
-                           settings=None, *, choose=None, confirm=None) -> ProcessStats:
-        return self._process(file_path, worksheet_name, range_text, output_path, settings, None, choose, confirm)
+                           settings=None, *, choose=None, confirm=None, auto_end=True) -> ProcessStats:
+        return self._process(file_path, worksheet_name, range_text, output_path, settings, None, choose, confirm, auto_end)
 
     def process_custom_data(self, file_path, worksheet_name, range_text, output_path, rules,
-                            settings=None, *, choose=None, confirm=None) -> CustomProcessStats:
-        return self._process(file_path, worksheet_name, range_text, output_path, settings, rules, choose, confirm)
+                            settings=None, *, choose=None, confirm=None, auto_end=True) -> CustomProcessStats:
+        return self._process(file_path, worksheet_name, range_text, output_path, settings, rules, choose, confirm, auto_end)
 
-    def _process(self, file_path, worksheet_name, range_text, output_path, settings, rules, choose, confirm):
+    def _process(self, file_path, worksheet_name, range_text, output_path, settings, rules, choose, confirm, auto_end):
         settings = settings or GradingSettings()
         settings = GradingSettings.from_dict(settings.to_dict())
         area = validate_range(range_text, settings.data_start_row)
@@ -330,6 +338,33 @@ class ExcelProcessor:
             source = self._source_headers(headers, area, color_mode=rules is None)
             items, gender_col = self._prepare_rules(rules, headers, source, choose, settings)
             metabolic_cols = self._metabolic_columns(headers, settings, choose)
+            if items is None:
+                source = {col: header for col, header in source.items() if not is_metadata(header)}
+            check_cols = set(source)
+            for item in items or ():
+                check_cols.add(item.column)
+                check_cols.update(bound.column for bound in item.rules)
+                check_cols.update(bound.prerequisite_column for bound in item.rules if bound.prerequisite_column is not None)
+            metabolic_checks = {col for name, col in metabolic_cols.items() if name != "性別"}
+            presence = {col for col in check_cols if not is_metadata(headers[col])} | metabolic_checks
+            read_cols = check_cols | set(metabolic_cols.values())
+            if gender_col and items:
+                read_cols.add(gender_col)
+            reader = WorksheetValues(worksheet, read_cols, area.data_start_row, area.end_row)
+            discovery = reader.last_populated(presence)
+            if discovery is None:
+                raise ExcelProcessError("設定範圍內沒有有效檢查資料，未產生輸出。")
+            last_row = discovery[0]
+            actual_area = replace(area, end_row=last_row) if auto_end else area
+            actual_range = format_range(replace(actual_area, start_row=area.data_start_row))
+            self.log(f"原設定範圍：{format_range(area)}｜資料起始列：{area.data_start_row}")
+            if auto_end:
+                self.log(f"自動偵測資料結束列：{last_row}")
+            end_label = "偵測到的結束列" if auto_end else "手動結束列"
+            self.log(
+                f"實際分析範圍：{actual_range}｜原設定 {format_range(area)}｜"
+                f"資料起始列 {area.data_start_row}｜{end_label} {actual_area.end_row}"
+            )
             level_columns, missing = self._plan_level_columns(worksheet, headers, choose)
             output_version = self._confirm_output(file_path, output_path, confirm)
             result_ranges = [
@@ -344,10 +379,10 @@ class ExcelProcessor:
                 worksheet.Cells(1, level_columns[level]).Value = level
             for result_range in result_ranges:
                 result_range.ClearContents()
-            self.log(f"分析範圍：{format_range(area)}，資料第 {area.data_start_row}～{area.end_row} 列")
             stats = self._scan(
-                worksheet, worksheet_name, area, source, level_columns,
+                worksheet, worksheet_name, actual_area, source, level_columns,
                 items, gender_col, metabolic_cols, settings.metabolic_level, headers,
+                reader.populated_rows(discovery, presence), metabolic_checks, format_range(area),
             )
             if settings.review_sheet:
                 self._write_review_sheet(stats.reviews)
@@ -596,9 +631,11 @@ class ExcelProcessor:
         raise ExcelProcessError("工作表不存在，請重新選擇工作表。")
 
     def _scan(self, worksheet, worksheet_name, area, headers, level_columns,
-              items, gender_col, metabolic_cols, metabolic_level, all_headers):
+              items, gender_col, metabolic_cols, metabolic_level, all_headers,
+              populated_rows, metabolic_checks, configured_range):
         stats_args = dict(
             worksheet_name=worksheet_name,
+            configured_range=configured_range,
             actual_range=format_range(replace(area, start_row=area.data_start_row)),
             scanned_rows=area.data_row_count,
         )
@@ -606,27 +643,22 @@ class ExcelProcessor:
             stats = ProcessStats(**stats_args)
         else:
             stats = CustomProcessStats(**stats_args, applied_rules=sum(len(item.rules) for item in items))
-            check_cols = {item.column for item in items}
-            for item in items:
-                check_cols.update(bound.column for bound in item.rules)
-                check_cols.update(bound.prerequisite_column for bound in item.rules if bound.prerequisite_column is not None)
         if metabolic_cols:
-            stats.metabolic_counts = dict.fromkeys(("符合", "不符合", "待確認"), 0)
-        for index, row in enumerate(range(area.data_start_row, area.end_row + 1), 1):
+            stats.metabolic_counts = dict.fromkeys(("符合", "不符合", "待確認", "無相關檢查結果，略過"), 0)
+        for row, values in populated_rows:
+            stats.valid_rows += 1
             results = {level: {} for level in LEVEL_HEADERS}
             if items is None:
                 for col, header in headers.items():
-                    cell = worksheet.Cells(row, col)
-                    if is_blank_value(cell.Value):
+                    if is_blank_value(values[col]):
                         continue
                     stats.non_empty_cells += 1
-                    level = COLOR_TO_LEVEL.get(self.get_cell_color_index(cell))
+                    level = COLOR_TO_LEVEL.get(self.get_cell_color_index(worksheet.Cells(row, col)))
                     stats.ignored_color_cells += level is None
                     if level:
                         results[level][header] = None
             else:
-                values = {col: worksheet.Cells(row, col).Value for col in check_cols}
-                gender = values.get(gender_col) if gender_col in values else worksheet.Cells(row, gender_col).Value if gender_col else None
+                gender = values.get(gender_col)
                 for item in items:
                     match = evaluate_item(item, values, gender)
                     if not is_blank_value(values[item.column]):
@@ -641,9 +673,9 @@ class ExcelProcessor:
                             worksheet_name, row, item.name, f"{column_index_to_letter(col)}｜{all_headers[col]}",
                             review_value(values[col]), match.reason,
                         ))
-            if metabolic_cols:
-                values = {name: worksheet.Cells(row, col).Value for name, col in metabolic_cols.items()}
-                screening = screen_metabolic(values)
+            if metabolic_cols and has_values(values, metabolic_checks):
+                metabolic_values = {name: values[col] for name, col in metabolic_cols.items()}
+                screening = screen_metabolic(metabolic_values)
                 stats.metabolic_counts[screening.status] += 1
                 if screening.status == "符合":
                     results[metabolic_level]["代謝症候群"] = None
@@ -655,7 +687,7 @@ class ExcelProcessor:
                     stats.reviews.append(ReviewEntry(
                         worksheet_name, row, "代謝症候群",
                         "；".join(f"{column_index_to_letter(col)}｜{all_headers[col]}" for _, col in fields),
-                        "；".join(review_value(values[name]) for name, _ in fields), reason,
+                        "；".join(review_value(metabolic_values[name]) for name, _ in fields), reason,
                     ))
             for level, names in results.items():
                 if names:
@@ -664,8 +696,13 @@ class ExcelProcessor:
                     # Excel 需要以單引號輸入可能被當成公式的表頭文字。
                     cell.Value = excel_text(text)
                     stats.level_counts[level] += len(names)
-            if index % 10 == 0 or index == area.data_row_count:
-                self.update_progress(index, area.data_row_count)
+            if stats.valid_rows % 10 == 0:
+                self.update_progress(row - area.data_start_row + 1, area.data_row_count)
+        stats.skipped_rows = stats.scanned_rows - stats.valid_rows
+        if metabolic_cols:
+            counts = stats.metabolic_counts
+            counts["無相關檢查結果，略過"] = stats.scanned_rows - sum(counts.values())
+        self.update_progress(area.data_row_count, area.data_row_count)
         return stats
 
     def _write_review_sheet(self, entries):
@@ -704,11 +741,12 @@ class ExcelOrganizerApp(ctk.CTk):
         super().__init__()
         self.title(f"Excel 管理級數整理工具 V{APP_VERSION}")
         self.geometry("1100x820")
-        self.minsize(900, 700)
+        self.minsize(850, 540)
         self.message_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.file_path_var = tk.StringVar()
         self.output_path_var = tk.StringVar()
         self.range_var = tk.StringVar(value=DEFAULT_RANGE)
+        self.auto_end_var = tk.BooleanVar(value=True)
         self.data_start_var = tk.StringVar(value="2")
         self.metabolic_enabled_var = tk.BooleanVar(value=False)
         self.metabolic_level_var = tk.StringVar(value="第三級")
@@ -731,7 +769,7 @@ class ExcelOrganizerApp(ctk.CTk):
 
     def _build_ui(self) -> None:
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(3, weight=1)
+        self.grid_rowconfigure(1, weight=1)
         header = ctk.CTkFrame(self, fg_color="transparent")
         header.grid(row=0, column=0, sticky="ew", padx=24, pady=(16, 8))
         header.grid_columnconfigure(0, weight=1)
@@ -739,7 +777,24 @@ class ExcelOrganizerApp(ctk.CTk):
         ctk.CTkLabel(header, text=f"V{APP_VERSION}", font=ctk.CTkFont(size=16, weight="bold"), text_color=("#1f6aa5", "#3b8ed0")).grid(row=0, column=1, padx=12)
         ctk.CTkButton(header, text="使用說明", width=100, command=self.show_help_window).grid(row=0, column=2)
 
-        common = ctk.CTkFrame(self, corner_radius=12)
+        viewport = ctk.CTkFrame(self, fg_color="transparent")
+        viewport.grid(row=1, column=0, sticky="nsew", padx=(12, 8))
+        viewport.grid_columnconfigure(0, weight=1)
+        viewport.grid_rowconfigure(0, weight=1)
+        self.body_canvas = tk.Canvas(viewport, highlightthickness=0, background=self._apply_appearance_mode(self.cget("fg_color")))
+        self.body_canvas.grid(row=0, column=0, sticky="nsew")
+        body_scroll = ttk.Scrollbar(viewport, command=self.body_canvas.yview)
+        body_scroll.grid(row=0, column=1, sticky="ns")
+        self.body_canvas.configure(yscrollcommand=body_scroll.set)
+        self.body = ctk.CTkFrame(self.body_canvas, fg_color=self.cget("fg_color"), corner_radius=0)
+        self.body.grid_columnconfigure(0, weight=1)
+        self.body_window = self.body_canvas.create_window(0, 0, window=self.body, anchor="nw")
+        self.body.bind("<Configure>", lambda _: self.body_canvas.configure(scrollregion=self.body_canvas.bbox("all")))
+        self.body_canvas.bind("<Configure>", self._resize_body)
+        for event in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.bind_all(event, self._scroll_body, add="+")
+
+        common = ctk.CTkFrame(self.body, corner_radius=12)
         common.grid(row=1, column=0, sticky="ew", padx=24, pady=(0, 10))
         common.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(common, text="Excel 檔案", anchor="w").grid(row=0, column=0, padx=(18, 10), pady=(14, 6))
@@ -760,6 +815,7 @@ class ExcelOrganizerApp(ctk.CTk):
         start_row = ctk.CTkEntry(range_controls, textvariable=self.data_start_var, width=75)
         start_row.pack(side="left")
         start_row.bind("<FocusOut>", self._save_valid_settings)
+        ctk.CTkCheckBox(range_controls, text="自動偵測資料結束列", variable=self.auto_end_var).pack(side="left", padx=(18, 0))
 
         metabolic_controls = ctk.CTkFrame(common, fg_color="transparent")
         metabolic_controls.grid(row=4, column=0, columnspan=3, sticky="ew", padx=18, pady=(6, 10))
@@ -782,7 +838,7 @@ class ExcelOrganizerApp(ctk.CTk):
             common, text="", anchor="w", justify="left", wraplength=820,
         )
 
-        self.tabs = ctk.CTkTabview(self, command=self._tab_changed)
+        self.tabs = ctk.CTkTabview(self.body, height=120, command=self._tab_changed)
         self.tabs.grid(row=2, column=0, sticky="ew", padx=24, pady=(0, 10))
         color_tab = self.tabs.add("依顏色分級")
         custom_tab = self.tabs.add("自訂分級")
@@ -790,20 +846,54 @@ class ExcelOrganizerApp(ctk.CTk):
         self._build_custom_tab(custom_tab)
 
         activity = ctk.CTkFrame(self, corner_radius=12)
-        activity.grid(row=3, column=0, sticky="nsew", padx=24, pady=(0, 18))
+        activity.grid(row=2, column=0, sticky="ew", padx=24, pady=(4, 10))
         activity.grid_columnconfigure(0, weight=1)
-        activity.grid_rowconfigure(3, weight=1)
+        activity.grid_columnconfigure(1, weight=0)
+        activity.grid_columnconfigure(2, weight=0)
         self.start_button = ctk.CTkButton(activity, text="開始依顏色分級", height=42, font=ctk.CTkFont(size=15, weight="bold"), command=self.start_processing)
-        self.start_button.grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 8))
+        self.start_button.grid(row=1, column=0, sticky="ew", padx=(12, 6), pady=6)
         self.progress = ctk.CTkProgressBar(activity, mode="determinate")
-        self.progress.grid(row=1, column=0, sticky="ew", padx=18, pady=(0, 10)); self.progress.set(0)
-        ctk.CTkLabel(activity, text="執行紀錄", font=ctk.CTkFont(size=14, weight="bold")).grid(row=2, column=0, sticky="w", padx=18)
+        self.progress.grid(row=2, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 8))
+        self.progress.set(0)
+        self.run_status = ctk.CTkLabel(activity, text="就緒", anchor="w")
+        self.run_status.grid(row=0, column=0, columnspan=3, sticky="ew", padx=12, pady=(4, 0))
+        self.log_button = ctk.CTkButton(activity, text="展開執行紀錄", width=112, command=self._toggle_log)
+        self.log_button.grid(row=1, column=1, padx=6)
         self.review_button = ctk.CTkButton(
             activity, text="待人工確認明細", width=125, state="disabled", command=self._show_reviews,
         )
-        self.review_button.grid(row=2, column=0, sticky="e", padx=18)
-        self.log_text = ctk.CTkTextbox(activity, wrap="word", height=130)
-        self.log_text.grid(row=3, column=0, sticky="nsew", padx=18, pady=(6, 14))
+        self.review_button.grid(row=1, column=2, padx=(6, 12))
+        self.log_text = ctk.CTkTextbox(activity, wrap="word", height=118, state="disabled")
+        self.log_text.grid(row=3, column=0, columnspan=3, sticky="ew", padx=12, pady=(0, 8))
+        self.log_text.grid_remove()
+
+    def _toggle_log(self):
+        if self.log_text.winfo_manager():
+            self.log_text.grid_remove()
+            self.log_button.configure(text="展開執行紀錄")
+        else:
+            self.log_text.grid()
+            self.log_button.configure(text="收合執行紀錄")
+
+    def _resize_body(self, event):
+        self.body_canvas.itemconfigure(self.body_window, width=event.width)
+        if hasattr(self, "rules_tree"):
+            # Keep several rows available in a small viewport and grow as the window gains space.
+            row_height = ttk.Style(self).lookup("Treeview", "rowheight")
+            height = max(3, (event.height - 475) // max(20, int(row_height or 20)))
+            self.rules_tree.configure(height=height)
+
+    def _scroll_body(self, event):
+        widget = event.widget
+        step = -1 if event.num == 4 or getattr(event, "delta", 0) > 0 else 1
+        while widget is not None:
+            if isinstance(widget, (ttk.Treeview, tk.Text, ttk.Scrollbar)):
+                return None
+            if widget in (self.body, self.body_canvas):
+                self.body_canvas.yview_scroll(step * 3, "units")
+                return "break"
+            widget = getattr(widget, "master", None)
+        return None
 
     def _build_color_tab(self, tab) -> None:
         tab.grid_columnconfigure(1, weight=1)
@@ -825,7 +915,7 @@ class ExcelOrganizerApp(ctk.CTk):
         for label, variable, values in (
             ("性別", self.rule_gender_filter, ["全部", "共用", "男", "女"]),
             ("分級", self.rule_level_filter, ["全部", *LEVEL_HEADERS]),
-            ("狀態", self.rule_status_filter, ["全部", "正常", "警告", "錯誤"]),
+            ("狀態", self.rule_status_filter, ["全部", *STATUS_LABELS.values()]),
         ):
             ctk.CTkLabel(filters, text=label).pack(side="left", padx=(4, 2))
             ctk.CTkComboBox(filters, variable=variable, values=values, state="readonly", width=92, command=lambda _=None: self._refresh_rules()).pack(side="left", padx=(0, 3))
@@ -838,18 +928,23 @@ class ExcelOrganizerApp(ctk.CTk):
         headings = ("順序", "欄位", "原始表頭", "目前對應", "性別", "判斷方式", "條件", "分級", "狀態")
         widths = (45, 45, 110, 125, 52, 100, 155, 65, 100)
         for key, heading, width in zip(columns, headings, widths):
-            self.rules_tree.heading(key, text=heading); self.rules_tree.column(key, width=width, minwidth=40, anchor="w")
+            self.rules_tree.heading(key, text=heading)
+            self.rules_tree.column(key, width=width, minwidth=width // 2, anchor="w", stretch=False)
         scrollbar = ttk.Scrollbar(table_box, orient="vertical", command=self.rules_tree.yview)
-        self.rules_tree.configure(yscrollcommand=scrollbar.set)
-        self.rules_tree.grid(row=1, column=0, sticky="ew", padx=(8, 0)); scrollbar.grid(row=1, column=1, sticky="ns", padx=(0, 8))
-        self.rules_tree.tag_configure("warning", background="#fff3cd"); self.rules_tree.tag_configure("error", background="#f8d7da")
+        horizontal = ttk.Scrollbar(table_box, orient="horizontal", command=self.rules_tree.xview)
+        self.rules_tree.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
+        self.rules_tree.grid(row=1, column=0, sticky="ew", padx=(8, 0))
+        scrollbar.grid(row=1, column=1, sticky="ns", padx=(0, 8))
+        horizontal.grid(row=2, column=0, sticky="ew", padx=(8, 0))
+        for status, color in STATUS_COLORS.items():
+            self.rules_tree.tag_configure(status, background=color)
         self.rules_tree.bind("<Double-1>", lambda _event: self._edit_selected_rule())
         self.rules_tree.bind("<<TreeviewSelect>>", lambda _event: self._show_selected_status())
         self.rules_summary = ctk.CTkLabel(table_box, text="", anchor="w")
-        self.rules_summary.grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=(3, 0))
+        self.rules_summary.grid(row=3, column=0, columnspan=2, sticky="ew", padx=8, pady=(3, 0))
         self.rule_status_detail = ctk.CTkLabel(table_box, text="", anchor="w", text_color=("gray35", "gray70"))
-        self.rule_status_detail.grid(row=3, column=0, columnspan=2, sticky="ew", padx=8)
-        actions = ctk.CTkFrame(table_box, fg_color="transparent"); actions.grid(row=4, column=0, columnspan=2, pady=4)
+        self.rule_status_detail.grid(row=4, column=0, columnspan=2, sticky="ew", padx=8)
+        actions = ctk.CTkFrame(table_box, fg_color="transparent"); actions.grid(row=0, column=0, columnspan=2, sticky="e", padx=(0, 8), pady=4)
         for text, command in (("新增規則", self.add_rule), ("編輯規則", self._edit_selected_rule), ("刪除規則", self._delete_selected_rule), ("上移", lambda: self._move_selected_rule(-1)), ("下移", lambda: self._move_selected_rule(1)), ("重新整理", self._refresh_rules)):
             ctk.CTkButton(actions, text=text, width=82, height=27, command=command).pack(side="left", padx=3)
 
@@ -888,9 +983,7 @@ class ExcelOrganizerApp(ctk.CTk):
             rule = self.rules[index]; status = self.rule_statuses[index]
             values = self._rule_table_values(index, rule, status)
             self.rules_tree.insert("", "end", iid=str(index), values=values, tags=(status.severity,))
-        warnings = sum(status.severity == "warning" for status in self.rule_statuses)
-        errors = sum(status.severity == "error" for status in self.rule_statuses)
-        self.rules_summary.configure(text=f"總規則 {len(self.rules)} 條｜警告 {warnings}｜錯誤 {errors}｜目前顯示 {len(indexes)}")
+        self.rules_summary.configure(text=f"總規則 {len(self.rules)} 條｜{status_summary(self.rule_statuses)}｜目前顯示 {len(indexes)}")
         self.rule_status_detail.configure(text="")
         if self.rules_overview_window is not None and self.rules_overview_window.winfo_exists():
             self._refresh_rules_overview()
@@ -1132,8 +1225,10 @@ class ExcelOrganizerApp(ctk.CTk):
                 messagebox.showerror("此規則已存在", "相同檢查項目、來源、性別、條件及分級的規則已存在。", parent=window)
                 return
             override_count = sum(saved_index in pair for pair in find_override_pairs(candidate_rules))
-            if related or override_count:
-                details = self._format_conflict_message(candidate_rules, saved_index, related, override_count)
+            item = self.advanced_settings.exam_items.get(rule.item_id)
+            actionable = [pair for pair in related if pair.is_same_condition or not (item and item.decision == "highest")]
+            if actionable:
+                details = self._format_conflict_message(candidate_rules, saved_index, actionable, override_count)
                 if not self._ask_confirmation("可能同時命中的規則", details, "仍然儲存", "返回修改", window):
                     return
             try:
@@ -1522,27 +1617,59 @@ class ExcelOrganizerApp(ctk.CTk):
     def show_import_preview(self, result) -> None:
         window = ctk.CTkToplevel(self); window.title("規則匯入預覽"); window.geometry("1050x620"); window.minsize(850, 480); window.transient(self)
         window.grid_columnconfigure(0, weight=1); window.grid_rowconfigure(1, weight=1)
-        normal = sum(row.severity == "normal" for row in result.rows); warnings = sum(row.severity == "warning" for row in result.rows); errors = sum(row.severity == "error" for row in result.rows)
-        summary = f"共讀取 {len(result.rows)} 條規則　正常：{normal}　警告：{warnings}　錯誤：{errors}"
-        if result.ignored_legacy_disabled: summary += f"\n已忽略 {result.ignored_legacy_disabled} 條舊版停用規則。"
-        if result.global_warnings: summary += "\n" + "；".join(result.global_warnings)
+        summary = f"共讀取 {len(result.rows)} 條規則｜{status_summary(result.rows)}"
+        if result.ignored_legacy_disabled:
+            summary += f"\n已忽略 {result.ignored_legacy_disabled} 條舊版停用規則。"
+        if result.global_warnings:
+            summary += "\n" + "；".join(result.global_warnings)
         summary += "\n匯入檔案設定\n" + result.settings.describe()
-        preview_text = ctk.CTkTextbox(window, height=165, wrap="word")
-        preview_text.grid(row=0, column=0, columnspan=2, sticky="ew", padx=14, pady=12)
+        preview_text = ctk.CTkTextbox(window, height=95, wrap="word")
+        preview_text.grid(row=0, column=0, columnspan=2, sticky="ew", padx=14, pady=(12, 4))
         preview_text.insert("1.0", summary)
         preview_text.configure(state="disabled")
         columns = ("row", "order", "column", "header", "gender", "operator", "condition", "level", "status", "detail")
-        tree = ttk.Treeview(window, columns=columns, show="headings")
-        headings = ("Excel列號", "順序", "欄位", "表頭", "性別", "判斷方式", "條件", "分級", "狀態", "問題說明")
-        widths = (75, 55, 55, 100, 55, 85, 120, 70, 55, 280)
-        for key, heading, width in zip(columns, headings, widths): tree.heading(key, text=heading); tree.column(key, width=width, anchor="w")
-        tree.tag_configure("warning", background="#fff3cd"); tree.tag_configure("error", background="#f8d7da")
+        tree = ttk.Treeview(window, columns=columns, show="headings", selectmode="browse")
+        headings = ("Excel列號", "順序", "欄位", "表頭", "性別", "判斷方式", "條件（含前置）", "分級", "狀態", "問題說明")
+        widths = (80, 60, 75, 160, 65, 120, 225, 80, 80, 285)
+        for key, heading, width in zip(columns, headings, widths):
+            tree.heading(key, text=heading)
+            tree.column(key, width=width, minwidth=max(42, width // 2), stretch=False, anchor="w")
+        for status, color in STATUS_COLORS.items():
+            tree.tag_configure(status, background=color)
         for row in result.rows:
-            rule = row.rule; detail = "；".join(row.errors + row.warnings)
-            values = (f"第 {row.excel_row} 列", row.order or "", rule.column if rule else "", rule.header if rule else "", rule.gender if rule else "", OPERATOR_LABELS.get(rule.operator, rule.operator) if rule else "", format_rule_details(rule) if rule and not row.errors else "", rule.level if rule else "", {"normal":"正常", "warning":"警告", "error":"錯誤"}[row.severity], detail)
+            rule = row.rule
+            detail = "；".join(row.errors + row.warnings + row.notices)
+            values = (
+                f"第 {row.excel_row} 列", row.order or "", rule.column if rule else "",
+                rule.header if rule else "", rule.gender if rule else "",
+                OPERATOR_LABELS.get(rule.operator, rule.operator) if rule else "",
+                format_rule_details(rule) if rule and not row.errors else "",
+                rule.level if rule else "", STATUS_LABELS[row.severity], detail,
+            )
             tree.insert("", "end", values=values, tags=(row.severity,))
-        tree.grid(row=1, column=0, sticky="nsew", padx=14); scrollbar = ttk.Scrollbar(window, command=tree.yview); scrollbar.grid(row=1, column=1, sticky="ns", padx=(0, 14)); tree.configure(yscrollcommand=scrollbar.set)
-        actions = ctk.CTkFrame(window, fg_color="transparent"); actions.grid(row=2, column=0, columnspan=2, pady=14)
+        tree.grid(row=1, column=0, sticky="nsew", padx=(14, 0))
+        vertical = ttk.Scrollbar(window, command=tree.yview)
+        horizontal = ttk.Scrollbar(window, orient="horizontal", command=tree.xview)
+        vertical.grid(row=1, column=1, sticky="ns", padx=(0, 14))
+        horizontal.grid(row=2, column=0, sticky="ew", padx=(14, 0))
+        tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        details = ctk.CTkTextbox(window, height=78, wrap="word", state="disabled")
+        details.grid(row=3, column=0, columnspan=2, sticky="ew", padx=14, pady=(6, 0))
+
+        def show_details(_event):
+            selection = tree.selection()
+            if selection:
+                values = tree.item(selection[0], "values")
+                detail_order = (6, 9, 8, 7, 3, 2, 4, 5, 0, 1)
+                message = "\n".join(f"{headings[index]}：{values[index]}" for index in detail_order if values[index])
+                details.configure(state="normal")
+                details.delete("1.0", "end")
+                details.insert("1.0", message)
+                details.configure(state="disabled")
+
+        tree.bind("<<TreeviewSelect>>", show_details)
+        actions = ctk.CTkFrame(window, fg_color="transparent")
+        actions.grid(row=4, column=0, columnspan=2, pady=10)
         ctk.CTkButton(actions, text="關閉並修改 Excel" if result.has_errors else "取消", fg_color="gray50", command=window.destroy).pack(side="left", padx=6)
         if not result.has_errors:
             ctk.CTkButton(actions, text="取代目前全部規則", command=lambda: self._confirm_excel_import(window, result, "replace")).pack(side="left", padx=6)
@@ -1568,8 +1695,7 @@ class ExcelOrganizerApp(ctk.CTk):
                 return
             next_settings = replace(result.settings, exam_items={**current_items, **result.settings.exam_items})
             statuses = collect_rule_statuses(deepcopy(next_rules), exam_items=next_settings.exam_items)
-            warning_count = sum(status.severity == "warning" for status in statuses)
-            message = f"合併後共有 {len(next_rules)} 條規則，重新檢查發現 {warning_count} 條警告規則。"
+            message = f"合併後共有 {len(next_rules)} 條規則｜{status_summary(statuses)}"
             action = "確定合併"
         message += "\n\n" + self._describe_settings_import(next_settings)
         if not self._ask_confirmation("匯入規則及設定", message, action, "取消", preview):
@@ -1580,9 +1706,8 @@ class ExcelOrganizerApp(ctk.CTk):
             self.show_error_message(f"規則匯入失敗，已恢復匯入前的規則及設定：{exc}")
             return
         preview.destroy()
-        warning_count = sum(bool(row.warnings) for row in result.rows)
         self._append_log(f"[OK] 成功匯入 {len(imported)} 條規則，目前共 {len(self.rules)} 條。")
-        messagebox.showinfo("規則匯入完成", f"成功匯入：{len(imported)} 條\n警告：{warning_count} 條\n目前規則總數：{len(self.rules)} 條")
+        messagebox.showinfo("規則匯入完成", f"成功匯入：{len(imported)} 條\n{status_summary(result.rows)}\n目前規則總數：{len(self.rules)} 條")
 
     def show_rules_overview(self) -> None:
         if self.rules_overview_window is not None and self.rules_overview_window.winfo_exists():
@@ -1595,7 +1720,7 @@ class ExcelOrganizerApp(ctk.CTk):
         self.overview_level_var = tk.StringVar(value="全部"); self.overview_status_var = tk.StringVar(value="全部")
         ctk.CTkLabel(controls, text="搜尋").pack(side="left", padx=(8, 3))
         ctk.CTkEntry(controls, textvariable=self.overview_search_var, width=200).pack(side="left", padx=(0, 10))
-        for label, variable, values in (("性別", self.overview_gender_var, ["全部", "共用", "男", "女"]), ("分級", self.overview_level_var, ["全部", *LEVEL_HEADERS]), ("狀態", self.overview_status_var, ["全部", "正常", "警告", "錯誤"])):
+        for label, variable, values in (("性別", self.overview_gender_var, ["全部", "共用", "男", "女"]), ("分級", self.overview_level_var, ["全部", *LEVEL_HEADERS]), ("狀態", self.overview_status_var, ["全部", *STATUS_LABELS.values()])):
             ctk.CTkLabel(controls, text=label).pack(side="left", padx=(5, 2))
             ctk.CTkComboBox(controls, variable=variable, values=values, state="readonly", width=105, command=lambda _=None: self._refresh_rules_overview()).pack(side="left", padx=(0, 5))
         self.overview_search_var.trace_add("write", lambda *_: self._refresh_rules_overview())
@@ -1605,7 +1730,8 @@ class ExcelOrganizerApp(ctk.CTk):
         self.overview_tree = ttk.Treeview(table, columns=columns, show="headings", selectmode="browse")
         for key, heading, width in zip(columns, ("順序", "欄位", "原始表頭", "目前對應", "性別", "判斷方式", "條件", "分級", "狀態"), (45, 45, 135, 123, 55, 100, 170, 70, 150)):
             self.overview_tree.heading(key, text=heading); self.overview_tree.column(key, width=width, minwidth=45, anchor="w", stretch=key in {"header", "mapping", "condition", "status"})
-        self.overview_tree.tag_configure("warning", background="#fff3cd"); self.overview_tree.tag_configure("error", background="#f8d7da")
+        for status, color in STATUS_COLORS.items():
+            self.overview_tree.tag_configure(status, background=color)
         yscroll = ttk.Scrollbar(table, orient="vertical", command=self.overview_tree.yview); xscroll = ttk.Scrollbar(table, orient="horizontal", command=self.overview_tree.xview)
         self.overview_tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
         self.overview_tree.grid(row=0, column=0, sticky="nsew"); yscroll.grid(row=0, column=1, sticky="ns"); xscroll.grid(row=1, column=0, sticky="ew")
@@ -1633,8 +1759,8 @@ class ExcelOrganizerApp(ctk.CTk):
         for index in indexes:
             rule = self.rules[index]; status = statuses[index]
             self.overview_tree.insert("", "end", values=self._rule_table_values(index, rule, status), tags=(status.severity,))
-        warning_count = sum(status.severity == "warning" for status in statuses); error_count = sum(status.severity == "error" for status in statuses)
-        self.overview_summary.configure(text=f"總規則 {len(self.rules)} 條｜目前顯示 {len(indexes)} 條｜警告 {warning_count}｜錯誤 {error_count}")
+        self.overview_summary.configure(text=f"總規則 {len(self.rules)} 條｜{status_summary(statuses)}｜目前顯示 {len(indexes)}")
+
 
     def close_rules_overview(self) -> None:
         if self.rules_overview_window is not None:
@@ -1694,16 +1820,18 @@ class ExcelOrganizerApp(ctk.CTk):
     def start_processing(self) -> None:
         mode = self._current_mode()
         if mode == "自訂分級":
-            conflicts = find_rule_conflicts(self.rules)
-            if conflicts and not self._ask_confirmation(
-                "規則重疊確認",
-                f"目前共有 {len(conflicts)} 組重疊或可能同時命中的規則。\n\n"
-                "各項目依設定採第一個符合的規則或最高級數，性別專用規則優先。\n\n"
-                "請確認是否繼續分析。",
-                "繼續分析",
-                "取消",
-            ):
-                return
+            headers = {column_index_to_letter(col): name for col, name in self.worksheet_headers.items()}
+            statuses = collect_rule_statuses(self.rules, headers or None, exam_items=self.advanced_settings.exam_items)
+            warnings = [status for status in statuses if status.severity == "warning"]
+            if warnings:
+                details = sorted({message for status in warnings for message in status.messages if message not in status.notices})
+                if not self._ask_confirmation(
+                    "規則警告確認",
+                    f"{status_summary(statuses)}\n\n" + "\n".join(details),
+                    "繼續分析", "取消",
+                ):
+                    return
+            self._append_log(f"[INFO] 執行前規則檢查｜{status_summary(statuses)}")
         path = self.file_path_var.get()
         name = self.worksheet_var.get()
         range_text = self.range_var.get()
@@ -1718,13 +1846,14 @@ class ExcelOrganizerApp(ctk.CTk):
             self.show_error_message(str(exc))
             return
         self.start_button.configure(state="disabled")
+        self.run_status.configure(text=f"正在執行{mode}")
         self.last_reviews = []
         self.review_button.configure(state="disabled")
         if self.review_window is not None and self.review_window.winfo_exists():
             self.review_window.destroy()
         self.progress.set(0)
         self._append_log(f"[INFO] 開始{mode}...")
-        args = (mode, path, name, range_text, output, deepcopy(self.rules), settings)
+        args = (mode, path, name, range_text, output, deepcopy(self.rules), settings, self.auto_end_var.get())
         threading.Thread(target=self._worker_process, args=args, daemon=True).start()
 
     def _request_from_worker(self, kind, *args):
@@ -1762,12 +1891,13 @@ class ExcelOrganizerApp(ctk.CTk):
         self.wait_window(dialog)
         return result
 
-    def _worker_process(self, mode, file_path, worksheet_name, range_text, output_path, rules, settings):
+    def _worker_process(self, mode, file_path, worksheet_name, range_text, output_path, rules, settings, auto_end):
         processor = ExcelProcessor(
             lambda value, maximum: self.message_queue.put(("progress", (value, maximum))),
             lambda message: self.message_queue.put(("log", message)),
         )
         options = {
+            "auto_end": auto_end,
             "choose": lambda *args: self._request_from_worker("choose_column", *args),
             "confirm": lambda *args: self._request_from_worker("confirm_output", *args),
         }
@@ -1812,17 +1942,24 @@ class ExcelOrganizerApp(ctk.CTk):
                     response.put(answer)
             elif kind == "progress":
                 value, maximum = payload; self.progress.set(value / maximum if maximum else 0)
-            elif kind == "log": self._append_log("[INFO] " + payload)
+            elif kind == "log":
+                self._append_log("[INFO] " + payload)
+                if payload.startswith("實際分析範圍："):
+                    self.run_status.configure(text=f"執行中｜{payload}")
             elif kind == "done":
                 mode, stats = payload
                 self.start_button.configure(state="normal")
                 self.progress.set(1)
+                self.run_status.configure(text=f"完成｜{stats.actual_range}｜有效 {stats.valid_rows} 列｜略過 {stats.skipped_rows} 列")
                 self.last_reviews = stats.reviews
                 self.review_button.configure(state="normal" if stats.reviews else "disabled")
                 message = stats.to_message()
                 self._append_log(f"[OK] {mode}完成！\n{message}")
                 messagebox.showinfo("完成", f"{mode}完成！\n\n{message}")
-            elif kind == "process_error": self.start_button.configure(state="normal"); self.show_error_message(payload)
+            elif kind == "process_error":
+                self.start_button.configure(state="normal")
+                self.run_status.configure(text="執行已停止，請查看訊息")
+                self.show_error_message(payload)
             elif kind == "error": self.show_error_message(payload)
         self.after(100, self._poll_queue)
 
@@ -1879,7 +2016,10 @@ class ExcelOrganizerApp(ctk.CTk):
         ctk.CTkButton(actions, text="關閉", command=window.destroy).pack(side="left", padx=6)
 
     def _append_log(self, message: str) -> None:
-        self.log_text.insert("end", message + "\n"); self.log_text.see("end")
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", message + "\n")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
 
     def show_error_message(self, message: str) -> None:
         self._append_log("[ERROR] " + message); messagebox.showerror("錯誤", message)

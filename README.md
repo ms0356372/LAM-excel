@@ -1,4 +1,4 @@
-# Excel 管理級數整理工具 V2.2
+# Excel 管理級數整理工具 V2.2.1
 
 使用 CustomTkinter 與 Excel COM（`pywin32`）整理健檢 Excel 的 Windows 桌面工具。執行活頁簿分級需使用已安裝 Microsoft Excel 的 Windows 電腦。
 
@@ -9,6 +9,20 @@
 3. 選擇「依顏色分級」或「自訂分級」。自訂模式可從既有的規則列表新增、雙擊編輯、刪除及調整順序，也可匯入 Excel 或載入 JSON。搜尋、篩選與規則總覽只影響顯示。
 4. 視需要勾選「自動計算代謝症候群並納入分級」，選擇符合時列入的級數，並檢視畫面上的欄位對應。可用「欄位對應」修正。
 5. 按下開始。若同一級有多個候選欄位，或規則表頭已變更，請在提示視窗確認對應後再繼續。結果另存至指定檔案。
+
+### 自動結束列與空白資料
+
+「自動偵測資料結束列」預設勾選。程式分批讀取檢查欄位的實際值，以最後一個有值的檢查列為結束列，並以使用者設定的結束列為上限。空白字元、公式回傳的空字串、格式、舊分級及姓名／工號／性別等基本資料不會延長範圍。數字 0 與無法解析的非空白檢查結果會進入既有判定流程。中間空白列會略過，後面的資料仍會處理。取消勾選後使用手動結束列，仍會略過空白列。
+
+自訂模式的前置條件與啟用的代謝症候群數值欄位也參與偵測。若六項代謝數值全無結果，該列只計入代謝略過人數，其餘已填的檢查項目仍可分級。完成摘要提供原設定範圍、實際範圍及有效／略過列數。全無檢查資料時停止，不建立或覆蓋輸出檔。
+
+成功輸出時，仍會清除原設定列範圍內的舊分級，包括自動縮短後的尾端。資料起始列以前及手動結束列以外的結果會保留。
+
+### 主畫面與規則提示
+
+上方設定與頁籤可垂直捲動。底部開始、進度及待人工確認明細固定顯示。規則表可垂直及水平捲動，欄寬可拖曳。執行紀錄收合時仍持續接收訊息，可再次展開查看。匯入預覽可捲動及調整欄寬，選取規則可閱讀長條件、前置條件與完整問題說明。
+
+規則狀態分為正常、提示、警告、錯誤。最高級數模式允許的重疊及性別優先覆寫列為提示。相同條件不同級數、完全重複及依序模式可能遮蔽的規則仍會警告。無效條件或無法對應的必要來源會阻擋相應操作。V2.2 Excel／JSON v3 欄位及規則判定方式沿用原格式。
 
 ### 結果欄位
 
@@ -209,7 +223,7 @@ python main.py
 ```bash
 python -m pip install pytest
 python -m pytest -q
-python -m compileall -q main.py config_manager.py item_engine.py source_location.py metabolic_engine.py rule_models.py rule_engine.py rule_excel.py rule_view.py tests/
+python -m compileall -q main.py config_manager.py data_rows.py item_engine.py source_location.py metabolic_engine.py rule_models.py rule_engine.py rule_excel.py rule_view.py tests/
 git diff --check
 ```
 

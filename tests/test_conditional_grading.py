@@ -225,3 +225,29 @@ def test_excel_round_trip_keeps_exact_comparison_text_for_numeric_json_values(tm
     restored, = parse_rules_excel(path).rules
     assert evaluate_rule("7.0", restored) and not evaluate_rule("7", restored)
     assert evaluate_rule("2.0", restored.prerequisite) and not evaluate_rule("2", restored.prerequisite)
+
+
+def test_rule_status_highest_notices_and_true_warning_roundtrip(tmp_path):
+    from rule_view import filter_rule_indexes, status_summary
+
+    settings = GradingSettings(exam_items={"xray": XRAY_ITEM})
+    rules = xray_rules()
+    statuses = collect_rule_statuses(rules, exam_items=settings.exam_items)
+    assert {status.severity for status in statuses} == {"info"}
+    assert filter_rule_indexes(rules, statuses, {}, status="提示") == list(range(len(rules)))
+    assert "提示 6｜警告 0" in status_summary(statuses)
+    rules.append(replace(rules[1], level="第四級"))
+    statuses = collect_rule_statuses(rules, exam_items=settings.exam_items)
+    assert statuses[1].severity == "warning"
+    assert "相同條件不同分級" in statuses[1].messages and statuses[1].notices
+    path = tmp_path / "rules.xlsx"
+    export_rules_to_excel(path, rules, settings=settings)
+    book = load_workbook(path)
+    assert book["規則"]["K2"].value.startswith("提示")
+    assert book["規則"]["K3"].value.startswith("警告")
+    book.close()
+    preview = parse_rules_excel(path)
+    assert [row.severity for row in preview.rows] == [status.severity for status in statuses]
+    assert preview.rows[1].notices and preview.rows[1].warnings
+    bad = replace(rules[0], item_id="unknown")
+    assert collect_rule_statuses([bad], exam_items=settings.exam_items)[0].severity == "error"
